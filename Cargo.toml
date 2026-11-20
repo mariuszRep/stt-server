@@ -26,6 +26,12 @@ uuid = { version = "=1.26.1", features = ["v4"] }
 fs4 = "=1.1.0"
 tower-http = { version = "=0.7.1", features = ["cors"] }
 
+# Local copies of transcribe-cpp 0.2.3 with one change: word boosting in the
+# Parakeet decoder (vendor/README.md).
+[patch.crates-io]
+transcribe-cpp = { path = "vendor/transcribe-cpp" }
+transcribe-cpp-sys = { path = "vendor/transcribe-cpp-sys" }
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "=0.8.1"
 # Already a transitive dependency (via tokio) at 0.61.2; pinned exactly and

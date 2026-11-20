@@ -65,6 +65,9 @@ pub struct DiagnosticsExtra {
     pub decode_ms: f32,
     pub truncated: bool,
     pub prompt_applied: bool,
+    /// How many `boost` words the decoder was given; the key is left out of
+    /// `x_diagnostics` when there were none.
+    pub boost_words: usize,
     /// `Some(applied)` when the request included a language hint at all
     /// (Bug 2); `None` when no hint was sent, so the key is omitted from
     /// `x_diagnostics` entirely rather than reported as a misleading
@@ -109,6 +112,9 @@ fn diagnostics_json(extra: &DiagnosticsExtra) -> Value {
     }
     if extra.truncated {
         v["truncated"] = json!(true);
+    }
+    if extra.boost_words > 0 {
+        v["boost_words"] = json!(extra.boost_words);
     }
     if extra.timestamps_unavailable {
         v["timestamps_unavailable"] = json!(true);
@@ -295,6 +301,7 @@ mod tests {
             decode_ms: 3.0,
             truncated: false,
             prompt_applied: false,
+            boost_words: 0,
             language_hint_applied: None,
             applied_language: None,
             language_evidence: LanguageEvidence::Unknown,
@@ -309,6 +316,8 @@ mod tests {
             task: PlannedTask::Transcribe,
             target_language: None,
             initial_prompt: None,
+            boost: Vec::new(),
+            boost_weight: crate::run_plan::DEFAULT_BOOST_WEIGHT,
             temperature: None,
             timestamps,
             response_format,

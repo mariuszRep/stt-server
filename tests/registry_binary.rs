@@ -95,6 +95,12 @@ fn the_binary_serves_the_registry_vocabulary_and_keeps_every_old_field() {
         for field in ADDED_TO_ROWS {
             object.remove(field);
         }
+        // Controls added to the capability matrix since then.
+        for key in ["capabilities", "effective_capabilities"] {
+            if let Some(matrix) = object.get_mut(key).and_then(Value::as_object_mut) {
+                matrix.remove("word_boost");
+            }
+        }
     }
     let old = serde_json::to_string(&old_rows).unwrap();
     assert_eq!(

@@ -1101,6 +1101,8 @@ struct TranscriptionFields {
     model: String,
     language: Option<String>,
     prompt: Option<String>,
+    boost: Vec<String>,
+    boost_weight: Option<f32>,
     temperature: Option<f32>,
     response_format: Option<String>,
     timestamp_granularities: Vec<String>,
@@ -1124,8 +1126,8 @@ fn duplicate_field(name: &str) -> ApiError {
 /// fields are rejected as they're seen (422 `unsupported_capability`) before
 /// any capability-aware planning happens; a duplicate of a non-repeatable
 /// field is rejected immediately as 400 `duplicate_field`.
-/// `timestamp_granularities` / `timestamp_granularities[]` are the one
-/// repeatable field. `target_language` (an extension to OpenAI) is accepted
+/// `timestamp_granularities` / `timestamp_granularities[]` and `boost` /
+/// `boost[]` (one word each; an extension) are the repeatable fields. `target_language` (an extension to OpenAI) is accepted
 /// on translations only; on transcriptions it is an unknown field.
 /// `priority` (another extension) is accepted on both.
 async fn parse_transcription_multipart(
@@ -1136,6 +1138,8 @@ async fn parse_transcription_multipart(
     let mut model: Option<String> = None;
     let mut language: Option<String> = None;
     let mut prompt: Option<String> = None;
+    let mut boost: Vec<String> = Vec::new();
+    let mut boost_weight_raw: Option<String> = None;
     let mut temperature_raw: Option<String> = None;
     let mut response_format: Option<String> = None;
     let mut timestamp_granularities: Vec<String> = Vec::new();
@@ -1168,6 +1172,15 @@ async fn parse_transcription_multipart(
                     return Err(duplicate_field("prompt"));
                 }
                 prompt = Some(field.text().await.map_err(invalid_multipart)?);
+            }
+            "boost" | "boost[]" => {
+                boost.push(field.text().await.map_err(invalid_multipart)?);
+            }
+            "boost_weight" => {
+                if boost_weight_raw.is_some() {
+                    return Err(duplicate_field("boost_weight"));
+                }
+                boost_weight_raw = Some(field.text().await.map_err(invalid_multipart)?);
             }
             "temperature" => {
                 if temperature_raw.is_some() {
@@ -1224,6 +1237,16 @@ async fn parse_transcription_multipart(
         })?),
         None => None,
     };
+    let boost_weight = match boost_weight_raw {
+        Some(raw) => Some(raw.trim().parse::<f32>().map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_boost",
+                "boost_weight must be a number",
+            )
+        })?),
+        None => None,
+    };
     let priority = match priority_raw.as_deref() {
         None => crate::queue::Priority::default(),
         Some(raw) => crate::queue::Priority::parse(raw).ok_or_else(|| {
@@ -1240,6 +1263,8 @@ async fn parse_transcription_multipart(
         model,
         language,
         prompt,
+        boost,
+        boost_weight,
         temperature,
         response_format,
         timestamp_granularities,
@@ -1495,6 +1520,8 @@ async fn transcribe_or_translate(
     let parsed = ParsedRequest {
         language: fields.language,
         prompt: fields.prompt,
+        boost: fields.boost,
+        boost_weight: fields.boost_weight,
         temperature: fields.temperature,
         response_format: fields.response_format,
         timestamp_granularities: fields.timestamp_granularities,
@@ -1613,6 +1640,7 @@ async fn transcribe_or_translate(
         decode_ms: transcript.timings.decode_ms,
         truncated,
         prompt_applied: plan.initial_prompt.is_some(),
+        boost_words: plan.boost.len(),
         language_hint_applied: plan
             .language_hint_provided
             .then_some(plan.language_hint_applied),

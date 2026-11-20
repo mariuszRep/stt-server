@@ -53,6 +53,10 @@ pub struct LoadedCaps {
     /// when a public whisper run-extension kind constant exists. `None` when
     /// no such probe was available at build time.
     pub whisper_ext_accepted: Option<bool>,
+    /// `Model::accepts_ext(ExtSlot::Run, TRANSCRIBE_EXT_KIND_PARAKEET_BOOST)`:
+    /// the decoder takes words to expect (`boost`). The Parakeet family's
+    /// transducer models (TDT, RNN-T); see `vendor/README.md`.
+    pub boost_ext_accepted: bool,
     /// A known upper bound on `initial_prompt` length, in tokens, when the
     /// engine exposes one. Investigated against transcribe-cpp 0.2.3:
     /// `Model::capabilities()` (`Capabilities`) has no prompt-length field,
@@ -136,6 +140,10 @@ impl LoadedCaps {
                 ExtSlot::Run,
                 transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_WHISPER_RUN,
             )),
+            boost_ext_accepted: model.accepts_ext(
+                ExtSlot::Run,
+                transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_PARAKEET_BOOST,
+            ),
             // See the field doc: no engine API in 0.2.3 publishes this.
             prompt_max_tokens: None,
             timestamp_granularity_rejected: false,
@@ -292,6 +300,11 @@ impl EffectiveCaps {
         whisper_gate(&self.loaded)
     }
 
+    /// Whether the decoder takes words to expect (the `boost` request field).
+    pub fn supports_word_boost(&self) -> bool {
+        self.loaded.boost_ext_accepted
+    }
+
     pub fn supports_language_hint(&self) -> bool {
         // Granite's run() never reads the language parameter; its language list is informational only.
         self.loaded.arch != "granite" && !self.loaded.languages.is_empty()
@@ -382,6 +395,25 @@ impl EffectiveCaps {
             mechanism: Some("whisper_initial_prompt"),
             scope: None,
             extra: json!({}),
+        };
+        let word_boost = ControlCapability {
+            status: if self.supports_word_boost() {
+                Status::Supported
+            } else {
+                Status::Unsupported
+            },
+            reason: if self.supports_word_boost() {
+                None
+            } else {
+                Some("model_lacks")
+            },
+            evidence: "loaded_model",
+            mechanism: Some("parakeet_word_boost"),
+            scope: Some("request"),
+            extra: json!({
+                "max_words": crate::run_plan::MAX_BOOST_WORDS,
+                "default_weight": crate::run_plan::DEFAULT_BOOST_WEIGHT,
+            }),
         };
         let language_hint_ok = self.supports_language_hint();
         let language_hint = ControlCapability {
@@ -527,6 +559,7 @@ impl EffectiveCaps {
         };
         json!({
             "prompt": prompt_vocab.to_json(),
+            "word_boost": word_boost.to_json(),
             "temperature": temperature.to_json(),
             "language_hint": language_hint.to_json(),
             "language_detect": language_detect.to_json(),

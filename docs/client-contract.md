@@ -438,6 +438,7 @@ probes) or `catalog_claim` (catalog view, unverified), and `reason`
 | Control | Source when loaded | Extra fields |
 |---|---|---|
 | `prompt`, `temperature` | whisper architecture | `max_tokens` (prompt) |
+| `word_boost` | the Parakeet decoder accepts the boost extension (TDT and RNN-T models; not CTC) | `max_words`, `default_weight` |
 | `language_hint` | language list | `languages` |
 | `language_detect` | `supports_language_detect` | |
 | `translation` | `supports_translate` | `target_languages` (the model's own list of target languages; `null` when the model translates but does not advertise its targets, meaning English only; `[]` when unsupported) |
@@ -624,7 +625,7 @@ response looked like the model produced nothing. Fixed by synthesizing a
 
 **Rule (from `CONVENTIONS.md`: "Advertise a control only after verifying
 its model-side effect... Clients omit unsupported or unknown controls
-rather than sending defaults"):** before sending `prompt`, `language`,
+rather than sending defaults"):** before sending `prompt`, `boost`, `language`,
 `temperature`, or `timestamp_granularities`, check this matrix; if a
 control's `status` isn't `"supported"`, omit the field entirely rather than
 sending a default or empty value. Sending an unsupported optional field is
@@ -746,6 +747,8 @@ knows no other provider's models. All of it is additive; no existing field chang
 | `language` | no | BCP-47-ish hint; omit unless the selected model's `language_hint` capability is `supported` |
 | `prompt` | no | opaque, verbatim text; omit unless `prompt` capability is `supported` |
 | `temperature` | no | `0.0..=1.0`; omit unless `temperature` capability is `supported` |
+| `boost` (repeatable, also `boost[]`) | no | **Extension.** One word (or short phrase) the speech is expected to hold per field, written the way it should appear; at most 100, each at most 80 bytes (`400 invalid_boost`). The decoder leans towards them, see Word boost below. Omit unless the `word_boost` capability is `supported`; blank values are ignored. |
+| `boost_weight` | no | **Extension.** How hard the decoder leans towards the `boost` words: above 0, at most 10; default 3. Needs at least one `boost` word (`400 invalid_boost`). |
 | `response_format` | no | `json` (default) \| `text` \| `verbose_json` \| `srt` \| `vtt` (subtitles, see Subtitle formats below) |
 | `timestamp_granularities` (repeatable) | no | `word` \| `segment`; only meaningful with `verbose_json` (ignored with `srt`/`vtt`); omit `word` unless `word_timestamps` capability is `supported` |
 | `priority` | no | **Extension.** `normal` (default) or `interactive`. Interactive requests are served before waiting normal ones, FIFO within each class; see 4.3. Any other value is `400 invalid_priority`. |
@@ -753,6 +756,16 @@ knows no other provider's models. All of it is additive; no existing field chang
 
 Any other field name is rejected as `422 unsupported_capability` before any
 model-aware planning happens; a field sent twice is `400 duplicate_field`.
+
+### Word boost (`boost`, the Parakeet family)
+
+A Parakeet transducer model (TDT or RNN-T) takes no prompt, but its decoder can be told words to expect. While the
+pieces it writes spell the start of a `boost` word, each piece that continues the word gets `boost_weight` added to
+its score before the decoder picks. A word that only the bonus brought in is kept when it is completed and a word
+boundary follows; otherwise the decoder goes back to before it and writes what it would have written. Words the model
+writes anyway are never changed, and a request without `boost` decodes exactly as before. `x_diagnostics.boost_words`
+is the number of words the decoder was given (left out when none). The live socket (5a) does not boost. The decoder
+change lives in this repository's copy of `transcribe-cpp` (`vendor/README.md`).
 
 ### Translation (`/v1/audio/translations`)
 
@@ -851,7 +864,8 @@ segment the engine returns, so the cue timing and text are the `verbose_json` se
   "language_hint_applied": true,      // omitted entirely if no hint was sent
   "applied_language": "en",           // omitted if nothing was resolved
   "target_language": "de",            // omitted unless the audio was translated
-  "truncated": true                    // omitted if false
+  "truncated": true,                   // omitted if false
+  "boost_words": 12                   // omitted when the request had no boost words
 }
 ```
 
@@ -1170,7 +1184,7 @@ source (`src/api.rs`, `src/audio.rs`, `src/auth.rs`, `src/catalog.rs`,
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend` |
+| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `invalid_boost` (too many or too long `boost` words, or a `boost_weight` that is not a number above 0 and at most 10, or sent without words), `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend` |
 | 401 | `unauthorized` |
 | 403 | `loopback_only` (`/v1/local/shutdown` from a non-loopback caller), `admin_required` (a valid user token used on an admin-only route -- see section 3), `network_not_private` (a non-loopback caller under `network_mode: "lan"`/`"tailscale"` while the live check doesn't currently allow it -- see 3.1) |
 | 404 | `model_not_found`, `operation_not_found`, `model_not_installed` (verify and remove of a never-installed id; **a transcription/translation naming a model that isn't downloaded or isn't a known id at all -- see 4.3**; `GET /v1/models/{id}` for a non-callable id) |

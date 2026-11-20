@@ -166,6 +166,7 @@ pub fn capability_matrix(model: &CatalogModel) -> Value {
     // that mechanism, hence `reason: "not_implemented"` rather than
     // `"model_lacks"` below for that case).
     let is_whisper_arch = model.architecture == "whisper";
+    let is_parakeet_arch = model.architecture == "parakeet";
     // Timestamps: NOT architecture-restricted here. Verified against
     // transcribe-cpp-sys 0.2.3's vendored C++ (see the long comment on
     // `capabilities::EffectiveCaps::max_timestamp_granularity`) that this
@@ -215,6 +216,9 @@ pub fn capability_matrix(model: &CatalogModel) -> Value {
     };
     let mut matrix = json!({
         "prompt": claim(is_whisper_arch, Value::Null, !is_whisper_arch),
+        // Word boosting lives in the Parakeet decoder (transducer heads only,
+        // which the catalog does not say): unverified until the model is loaded.
+        "word_boost": claim(is_parakeet_arch, Value::Null, !is_parakeet_arch),
         "temperature": claim(is_whisper_arch, Value::Null, !is_whisper_arch),
         "language_hint": claim(
             multi_language && model.architecture != "granite",
