@@ -783,6 +783,9 @@ async fn start_item(app: &std::sync::Arc<App>, config: &SessionConfig) -> Result
         response_format: None,
         timestamp_granularities: Vec::new(),
         target_language: config.target_language.clone(),
+        // Word boosting is a batch-decode option; a live stream has none.
+        boost: Vec::new(),
+        boost_weight: None,
     };
     let endpoint = if translating {
         Endpoint::Translations
