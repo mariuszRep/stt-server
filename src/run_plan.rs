@@ -47,6 +47,10 @@ pub enum ResponseFormat {
     Json,
     Text,
     VerboseJson,
+    /// SubRip subtitles built from the segment timestamps.
+    Srt,
+    /// WebVTT subtitles built from the segment timestamps.
+    Vtt,
 }
 
 impl ResponseFormat {
@@ -55,10 +59,23 @@ impl ResponseFormat {
             "json" => Some(ResponseFormat::Json),
             "text" => Some(ResponseFormat::Text),
             "verbose_json" => Some(ResponseFormat::VerboseJson),
+            "srt" => Some(ResponseFormat::Srt),
+            "vtt" => Some(ResponseFormat::Vtt),
             _ => None,
         }
     }
 }
+
+/// The most `boost` words one request may carry.
+pub const MAX_BOOST_WORDS: usize = 100;
+/// The longest one `boost` word (or short phrase) may be, in bytes.
+pub const MAX_BOOST_WORD_BYTES: usize = 80;
+/// The `boost_weight` used when the request names none: what is added to the
+/// logit of a piece that continues a boosted word. Picked on real dictation
+/// (docs/parity-ledger.md, "Word boost").
+pub const DEFAULT_BOOST_WEIGHT: f32 = 3.0;
+/// The largest `boost_weight` accepted.
+pub const MAX_BOOST_WEIGHT: f32 = 10.0;
 
 /// The parsed, engine-agnostic request fields this module plans against.
 #[derive(Debug, Clone, Default)]
@@ -74,6 +91,13 @@ pub struct ParsedRequest {
     /// extension to OpenAI, which translates to English only). `None` means
     /// the default, English.
     pub target_language: Option<String>,
+    /// Words the speech is expected to hold (`boost`, repeatable; an
+    /// extension to OpenAI), written the way they should appear. The client
+    /// picks them; nothing here adds or removes one.
+    pub boost: Vec<String>,
+    /// How hard the decoder leans towards `boost` (`boost_weight`); `None`
+    /// means [`DEFAULT_BOOST_WEIGHT`].
+    pub boost_weight: Option<f32>,
 }
 
 /// The finished, engine-ready plan.
@@ -85,6 +109,11 @@ pub struct Plan {
     pub task: PlannedTask,
     pub target_language: Option<String>,
     pub initial_prompt: Option<String>,
+    /// The words the decoder is told to expect, trimmed; empty means the
+    /// unchanged decode.
+    pub boost: Vec<String>,
+    /// The weight `boost` is applied with.
+    pub boost_weight: f32,
     pub temperature: Option<f32>,
     pub timestamps: TimestampGranularity,
     pub response_format: ResponseFormat,
@@ -118,7 +147,9 @@ impl Plan {
     /// Build the transcribe-cpp `RunOptions` for this plan. Only attaches the
     /// whisper `RunExtension` when a prompt or temperature is actually set.
     pub fn to_run_options(&self) -> transcribe_cpp::RunOptions {
-        use transcribe_cpp::{RunExtension, RunOptions, Task, TimestampKind, WhisperRunOptions};
+        use transcribe_cpp::{
+            ParakeetBoostOptions, RunExtension, RunOptions, Task, TimestampKind, WhisperRunOptions,
+        };
 
         let timestamps = match self.timestamps {
             TimestampGranularity::None => TimestampKind::None,
@@ -132,6 +163,13 @@ impl Plan {
                 initial_prompt: self.initial_prompt.clone(),
                 temperature: self.temperature,
                 ..Default::default()
+            }))
+        } else if !self.boost.is_empty() {
+            // Planning refused `boost` on every model that takes a prompt, so
+            // the two extensions never meet.
+            Some(RunExtension::ParakeetBoost(ParakeetBoostOptions {
+                words: self.boost.clone(),
+                weight: self.boost_weight,
             }))
         } else {
             None
@@ -335,6 +373,48 @@ pub fn plan(
         None
     };
 
+    // --- boost ----------------------------------------------------------
+    let boost: Vec<String> = request
+        .boost
+        .iter()
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if request.boost_weight.is_some() && boost.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_boost",
+            "boost_weight needs at least one boost word",
+        ));
+    }
+    if !boost.is_empty() && !caps.supports_word_boost() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_capability",
+            "This model does not support 'boost'",
+        ));
+    }
+    if boost.len() > MAX_BOOST_WORDS || boost.iter().any(|word| word.len() > MAX_BOOST_WORD_BYTES) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_boost",
+            "Too many boost words, or one is too long",
+        )
+        .with_details(json!({
+            "max_words": MAX_BOOST_WORDS,
+            "max_word_bytes": MAX_BOOST_WORD_BYTES,
+        })));
+    }
+    let boost_weight = request.boost_weight.unwrap_or(DEFAULT_BOOST_WEIGHT);
+    if !(boost_weight > 0.0 && boost_weight <= MAX_BOOST_WEIGHT) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_boost",
+            "boost_weight must be above 0 and at most 10",
+        ));
+    }
+
     // --- temperature -----------------------------------------------------
     let temperature = match request.temperature {
         Some(t) => {
@@ -409,6 +489,20 @@ pub fn plan(
                 (TimestampGranularity::None, false)
             }
         }
+        ResponseFormat::Srt | ResponseFormat::Vtt => {
+            // Subtitles are segment timestamps rendered as cues. A model that cannot
+            // produce them gets an error, not an empty or invented file, and the
+            // choice is explicit so it is never silently downgraded.
+            // `timestamp_granularities` only shapes `verbose_json` and is ignored here.
+            if !caps.supports_segment_timestamps() {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unsupported_capability",
+                    "This model does not produce segment timestamps, so it cannot return srt or vtt",
+                ));
+            }
+            (TimestampGranularity::Segment, true)
+        }
         ResponseFormat::Json | ResponseFormat::Text => (TimestampGranularity::None, false),
     };
 
@@ -465,6 +559,8 @@ pub fn plan(
         task,
         target_language,
         initial_prompt,
+        boost,
+        boost_weight,
         temperature,
         timestamps,
         response_format,
@@ -534,6 +630,15 @@ mod tests {
             prompt_max_tokens: None,
             timestamp_granularity_rejected: false,
             supports_streaming: false,
+            ..Default::default()
+        })
+    }
+
+    fn no_timestamps_caps() -> EffectiveCaps {
+        EffectiveCaps::new(LoadedCaps {
+            arch: "canary".to_string(),
+            languages: vec!["en".to_string()],
+            max_timestamp_kind: TimestampGranularity::None,
             ..Default::default()
         })
     }
@@ -1033,12 +1138,140 @@ mod tests {
     // --- response_format --------------------------------------------------
 
     #[test]
-    fn srt_response_format_is_422() {
+    fn an_unknown_response_format_is_422() {
         let mut r = req();
-        r.response_format = Some("srt".to_string());
+        r.response_format = Some("diarized_json".to_string());
         let err = plan(&r, &whisper_caps(), Endpoint::Transcriptions, None).unwrap_err();
         assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(err.code, "unsupported_capability");
+    }
+
+    #[test]
+    fn srt_and_vtt_plan_explicit_segment_timestamps_on_both_endpoints() {
+        for format in ["srt", "vtt"] {
+            for endpoint in [Endpoint::Transcriptions, Endpoint::Translations] {
+                let mut r = req();
+                r.response_format = Some(format.to_string());
+                let p = plan(&r, &whisper_caps(), endpoint, None).unwrap();
+                assert_eq!(p.timestamps, TimestampGranularity::Segment, "{format}");
+                assert!(p.timestamps_explicit, "{format}");
+                assert_eq!(
+                    p.response_format,
+                    if format == "srt" {
+                        ResponseFormat::Srt
+                    } else {
+                        ResponseFormat::Vtt
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn srt_and_vtt_ignore_timestamp_granularities() {
+        let mut r = req();
+        r.response_format = Some("srt".to_string());
+        r.timestamp_granularities = vec!["word".to_string()];
+        let p = plan(&r, &whisper_caps(), Endpoint::Transcriptions, None).unwrap();
+        assert_eq!(p.timestamps, TimestampGranularity::Segment);
+    }
+
+    #[test]
+    fn srt_and_vtt_are_422_on_a_model_without_segment_timestamps() {
+        for format in ["srt", "vtt"] {
+            let mut r = req();
+            r.response_format = Some(format.to_string());
+            let err = plan(&r, &no_timestamps_caps(), Endpoint::Transcriptions, None).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code, "unsupported_capability");
+            assert!(
+                err.message.contains("segment timestamps"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    // --- boost ---------------------------------------------------------------
+
+    fn boost_caps() -> EffectiveCaps {
+        let mut caps = non_whisper_caps();
+        caps.loaded.boost_ext_accepted = true;
+        caps
+    }
+
+    #[test]
+    fn boost_words_are_trimmed_and_get_the_default_weight() {
+        let mut r = req();
+        r.boost = vec![
+            " Stanzo ".to_string(),
+            "".to_string(),
+            "New Relic".to_string(),
+        ];
+        let p = plan(&r, &boost_caps(), Endpoint::Transcriptions, None).unwrap();
+        assert_eq!(p.boost, vec!["Stanzo", "New Relic"]);
+        assert_eq!(p.boost_weight, DEFAULT_BOOST_WEIGHT);
+        match p.to_run_options().family {
+            Some(transcribe_cpp::RunExtension::ParakeetBoost(options)) => {
+                assert_eq!(options.words, vec!["Stanzo", "New Relic"]);
+                assert_eq!(options.weight, DEFAULT_BOOST_WEIGHT);
+            }
+            other => panic!("expected the boost extension, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_boost_words_the_run_has_no_extension() {
+        let mut r = req();
+        r.boost = vec!["  ".to_string()];
+        let p = plan(&r, &boost_caps(), Endpoint::Transcriptions, None).unwrap();
+        assert!(p.boost.is_empty());
+        assert!(p.to_run_options().family.is_none());
+        // Blank words ask for nothing, so a model without boosting takes them too.
+        assert!(plan(&r, &non_whisper_caps(), Endpoint::Transcriptions, None).is_ok());
+    }
+
+    #[test]
+    fn boost_is_refused_on_a_model_that_cannot_boost() {
+        let mut r = req();
+        r.boost = vec!["Stanzo".to_string()];
+        for caps in [non_whisper_caps(), whisper_caps()] {
+            let err = plan(&r, &caps, Endpoint::Transcriptions, None).unwrap_err();
+            assert_eq!(err.code, "unsupported_capability");
+            assert!(err.message.contains("boost"));
+        }
+    }
+
+    #[test]
+    fn boost_weight_and_size_limits() {
+        let mut r = req();
+        r.boost = vec!["Stanzo".to_string()];
+        r.boost_weight = Some(3.5);
+        let p = plan(&r, &boost_caps(), Endpoint::Transcriptions, None).unwrap();
+        assert_eq!(p.boost_weight, 3.5);
+
+        for weight in [0.0, -1.0, MAX_BOOST_WEIGHT + 0.1, f32::NAN] {
+            r.boost_weight = Some(weight);
+            let err = plan(&r, &boost_caps(), Endpoint::Transcriptions, None).unwrap_err();
+            assert_eq!(err.code, "invalid_boost", "weight {weight}");
+        }
+
+        let mut alone = req();
+        alone.boost_weight = Some(2.0);
+        let err = plan(&alone, &boost_caps(), Endpoint::Transcriptions, None).unwrap_err();
+        assert_eq!(err.code, "invalid_boost");
+
+        let mut many = req();
+        many.boost = vec!["word".to_string(); MAX_BOOST_WORDS + 1];
+        let err = plan(&many, &boost_caps(), Endpoint::Transcriptions, None).unwrap_err();
+        assert_eq!(err.code, "invalid_boost");
+        many.boost.truncate(MAX_BOOST_WORDS);
+        assert!(plan(&many, &boost_caps(), Endpoint::Transcriptions, None).is_ok());
+
+        let mut long = req();
+        long.boost = vec!["x".repeat(MAX_BOOST_WORD_BYTES + 1)];
+        let err = plan(&long, &boost_caps(), Endpoint::Transcriptions, None).unwrap_err();
+        assert_eq!(err.code, "invalid_boost");
     }
 
     // --- to_run_options -----------------------------------------------------
