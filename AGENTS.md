@@ -5,8 +5,8 @@ models and serves batch transcription through an OpenAI-compatible API.
 
 ## Read Order
 
-1. `VISION.md` — approved product intent; do not edit without explicit human instruction
-2. `CONVENTIONS.md` — architecture and behaviour rules
+1. The vision in `.project/visions/` (read it with the workspace-graph MCP `graph_read context`); it is the product intent
+2. The working rules at the end of this file
 3. This file
 4. The relevant goal: `.projectflows/goals/<status>/<slug>/GOAL.md` in this repository, and
    for cross-repo context the workspace goals in
@@ -42,7 +42,7 @@ models and serves batch transcription through an OpenAI-compatible API.
 - `src/api.rs` router and handlers; `src/app.rs` state and startup reconciliation
 - `src/catalog.rs`, `src/capabilities.rs`, `src/run_plan.rs`, `src/format.rs` — models,
   capabilities, request planning, responses
-- `src/subtitles.rs` � SRT and WebVTT rendering for `response_format=srt|vtt` (pure; cues come from `format.rs`)
+- `src/subtitles.rs` — SRT and WebVTT rendering for `response_format=srt|vtt` (pure; cues come from `format.rs`)
 - `src/download.rs`, `src/import.rs`, `src/verify.rs`, `src/dropin.rs`, `src/gguf_probe.rs`
 - `src/queue.rs`, `src/engine.rs` — inference queue and model load/swap
 - `src/realtime.rs` — live streaming transcription over WebSocket (`GET /v1/realtime`)
@@ -122,9 +122,20 @@ npm run vt -- server prod <ver> [--local]  tag the tested SHA; release.yml (or -
 ## Rules
 
 - Commit messages are conventional; record evidence (tests, real checks, binary size and
-  SHA-256) in `docs/feasibility-2026-09-25.md` and `docs/parity-ledger.md`.
+  SHA-256) in the pull request or goal.
 - Never commit models, audio, transcripts, databases, tokens, or anything under `s/` or
   `test-data*`.
 - Do not implement destructive data purge without explicit approval of that exact scope.
 - Architectural choices the goal does not settle are the user's to make: ask, or list them
   as open decisions; do not settle them silently.
+
+## Working rules
+
+- Build and test locally first; candidate and release builds are dispatch-only and promote the tested binary and its checksum.
+- Health reports version and api_level; bump api_level whenever clients must change.
+- State changes go through versioned forward migrations with a backup before each.
+- Code adapted from Handy keeps its attribution and the third-party notice.
+- Capabilities come from what the engine really does for the loaded model, never a hand-kept list.
+- Keep source benchmarks, editorial rank and local measurements as separately labelled facts.
+- Unsettled architecture is the owner's call: ask.
+- docs/client-contract.md is the authoritative client contract; update it with every API change.
