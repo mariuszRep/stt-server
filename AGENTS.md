@@ -139,3 +139,7 @@ npm run vt -- server prod <ver> [--local]  tag the tested SHA; release.yml (or -
 - Keep source benchmarks, editorial rank and local measurements as separately labelled facts.
 - Unsettled architecture is the owner's call: ask.
 - docs/client-contract.md is the authoritative client contract; update it with every API change.
+- Real-model checks never touch the owner's running server (port 54321) or his data folders.
+- Catalog models are checked at their default quantisation only.
+- Reused Handy ideas are pinned to an upstream commit with the licence reviewed.
+- Prefer OpenAI field names for any new request or response field.
