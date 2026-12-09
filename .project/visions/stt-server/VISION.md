@@ -2,7 +2,7 @@
 id: vision:stt-server
 title: STT Server
 status: approved
-description: "An independent local service that runs models of every kind: speech, AI and read-aloud."
+description: "An independent local service that runs the models a person chooses, plus small built-in helpers."
 ---
 # STT Server
 
