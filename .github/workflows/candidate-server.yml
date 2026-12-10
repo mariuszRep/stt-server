@@ -4,7 +4,7 @@ name: Server Candidate
 # it, with its checksum and provenance manifest, in a private draft Release
 # named candidate-<sha>. That candidate is what a human acceptance-tests before
 # tagging. workflow_dispatch-only, deliberately: merging never builds anything.
-# Run it with `npm run vt -- server uat` from voice-typer/ root, or use
+# Run it with `npm run vt -- server uat` from whisper-vibes/, or use
 # `npm run vt -- server uat --local` to build on this machine with zero
 # Actions minutes (same assets, same contract).
 
