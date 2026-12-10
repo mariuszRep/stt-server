@@ -8,18 +8,17 @@ models and serves batch transcription through an OpenAI-compatible API.
 1. The vision in `.project/visions/` (read it with the workspace-graph MCP `graph_read context`); it is the product intent
 2. The working rules at the end of this file
 3. This file
-4. The relevant goal: `.projectflows/goals/<status>/<slug>/GOAL.md` in this repository, and
-   for cross-repo context the workspace goals in
-   `D:\Users\mariu\Projects\voice-typer\.projectflows\goals\done\`
-   (`build-stt-server-next`, `migrate-voice-typer-to-stt-server-next`,
-   `promote-stt-server-next-to-stt-server`: historical slugs, all completed)
+4. The relevant goal: `.projectflows/goals/<status>/<slug>/GOAL.md` in this repository. The
+   old cross-repo workspace goals (`build-stt-server-next`, `migrate-voice-typer-to-stt-server-next`,
+   `promote-stt-server-next-to-stt-server`: historical slugs, all completed) were folded into the
+   visions; the files remain in the `mariuszRep/voice-typer` git history (removed in `d669d09`)
 5. `README.md`, `docs/client-contract.md`, then the relevant source
 
 ## Repository
 
-- `mariuszRep/stt-server`, checked out in the workspace as `voice-typer/stt-server` on the
-  integration branch `voice-typer-windows` (see the workspace `AGENTS.md` for the sibling-clone
-  rules and the cross-repo train).
+- `mariuszRep/stt-server`, checked out as `Projects/stt-server` beside `Projects/stanzo` (the
+  workspace) on the integration branch `voice-typer-windows` (see `../stanzo/AGENTS.md` for the
+  branch rules and the cross-repo train).
 - This code was first developed under the working name `stt-server-next` and took over this repository at 0.3.0. The
   earlier provider-based server is preserved at tag `legacy-provider-final` and branch
   `legacy`; the previous `main` at tag `legacy-main-final`. Its releases (up to v0.2.10) are
@@ -74,7 +73,7 @@ $env:PATH="C:\Program Files\CMake\bin;$env:PATH"
 $env:VULKAN_SDK='C:\VulkanSDK\1.4.357.0'; $env:LIB="$env:VULKAN_SDK\Lib;$env:LIB"
 $env:TRANSCRIBE_CMAKE_ARGS='-DGGML_NATIVE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
 $env:RUSTFLAGS='-C target-feature=+crt-static'
-$env:CARGO_TARGET_DIR='D:\Users\mariu\Projects\voice-typer\stt-server\s'
+$env:CARGO_TARGET_DIR='D:\Users\mariu\Projects\stt-server\s'
 ```
 
 Required before any commit:
