@@ -16,9 +16,7 @@ STT Server is an independent local model service. A person installs one program 
 
 **Loading.** A live dictation goes first on the graphics chip, and other AI work waits. The models a client asks to keep ready stay loaded: the dictation model always, the default AI model while memory allows. After another speech model was used, the default is loaded back in the background. Any other model is let go about five minutes after its last use. A client's instructions are kept warm for every model until the model or the instructions change.
 
-**Built-in helpers.** Small fixed models come inside the server and are never chosen or downloaded: CAM++ tells speakers apart. They run in Rust inside the server.
-
-**Speakers.** A transcription can ask for speakers; the answer then says who spoke when, in the same response. A model that can tell speakers apart does it itself; otherwise the server uses its built-in CAM++. Each model states which it does.
+**Built-in helpers.** Small fixed models come inside the server and are never chosen or downloaded: CAM++ tells speakers apart (see Speaker detection). They run in Rust inside the server.
 
 Uninstalling keeps the downloaded models; they are removed only if the person ticks delete in the uninstaller.
 
