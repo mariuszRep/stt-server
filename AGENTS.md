@@ -1,14 +1,16 @@
 # AGENTS.md — STT Server
 
-This repository owns `stt-server`: a single Windows executable that manages GGUF speech
-models and serves batch transcription through an OpenAI-compatible API.
+This repository owns `stt-server`: a single Windows executable that manages local GGUF models
+of every type (speech-to-text, language, vision, combined, read-aloud, embeddings) and serves
+them through an OpenAI-compatible API. It is the local provider of the Local model platform
+workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visions/stt-server/`.
 
 ## Read Order
 
 1. The vision in `.project/visions/` (read it with the workspace-graph MCP `graph_read context`); it is the product intent
 2. The working rules at the end of this file
 3. This file
-4. The relevant goal: `.projectflows/goals/<status>/<slug>/GOAL.md` in this repository. The
+4. The relevant goal: `.project/goals/<slug>/GOAL.md` in this repository (read it with `graph_read context`; older goals live under `.projectflows/goals/`). The
    old cross-repo workspace goals (`build-stt-server-next`, `migrate-voice-typer-to-stt-server-next`,
    `promote-stt-server-next-to-stt-server`: historical slugs, all completed) were folded into the
    visions; the files remain in the `mariuszRep/voice-typer` git history (removed in `d669d09`)
@@ -33,7 +35,7 @@ models and serves batch transcription through an OpenAI-compatible API.
 
 | Owns | Must not own |
 |---|---|
-| Model catalog, download, import, drop-in refresh, verification, selection, loading, removal; batch transcription and translation; offline speech detection and speaker embeddings on finished audio (Silero and CAM++, pure Rust); capability matrix; queue; CLI and process modes; install scope and data folder; auth with admin and user tokens; network modes (local, LAN, Tailscale); CORS; self-update; system information; SQLite state | Microphone capture, live VAD and chunking (client-side; offline speech detection on finished audio is a server capability, owner direction 2026-10-17), the dictation session, prompt or vocabulary construction, transcript editing (all client-side); provider processes or descriptors; hardware-based model ranking |
+| Model catalog for every model type, download, import, drop-in refresh, verification, selection, loading (one model ready per role), removal; the inference engine (transcribe-cpp today, llama.cpp as the target for every model type); OpenAI-style serving of every model type: transcription and translation, live transcription, chat completions (text, image and audio input), read-aloud (`/v1/audio/speech`), embeddings; offline speech detection and speaker embeddings on finished audio (Silero and CAM++, pure Rust); capability matrix; queue; CLI and process modes; install scope and data folder; auth with admin and user tokens; network modes (local, LAN, Tailscale); CORS; self-update; system information; SQLite state | Microphone capture, live VAD and chunking (client-side; offline speech detection on finished audio is a server capability, owner direction 2026-10-17), the dictation session, prompt or vocabulary construction, transcript editing (all client-side); combining local and cloud providers (stt-sdk); provider processes or descriptors; any second compute runtime (ONNX Runtime, PyTorch, Python); hardware-based model ranking |
 
 ## Layout
 
