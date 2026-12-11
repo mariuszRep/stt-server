@@ -8,7 +8,7 @@ description: "An independent local service that runs the models a person chooses
 
 STT Server is an independent local model service. A person installs one program that installs, loads and runs local models a person chooses (see Models of every type), plus small built-in helpers, for Stanzo or any other application. It replaces Ollama for local AI. It is the local provider of the Local model platform: it behaves like a cloud provider, and stt-sdk combines it with them. Clients own microphone capture, dictation sessions, chunking, speech detection, prompts and vocabulary, and editing the result.
 
-**One program, one engine.** Every model runs on llama.cpp (ggml-org/llama.cpp, MIT) inside the program, through the `llama-cpp-2` Rust crate (utilityai/llama-cpp-rs) with its `mtmd` feature: one ggml, one model format (GGUF), one memory budget. No helper processes, no Python, and nothing that needs ONNX Runtime, PyTorch or a second GPU runtime. transcribe-cpp stays beside it, built as a separate library so the two ggml copies never meet, only until llama.cpp matches it for dictation (see Speech-to-text models). The llama.cpp version is pinned and moved forward only after a test loads one model per role. It runs on the CPU everywhere, uses the graphics chip (Vulkan) when it can, and always says which one it actually used.
+**One installed program, two engines.** Speech-to-text runs on transcribe-cpp (handy-computer/transcribe.cpp, MIT, vendored with our word-boosting patch), which covers the whole speech catalog: Parakeet in every variant including Unified, Canary, Whisper, Nemotron, Voxtral, Qwen3-ASR, GigaAM, Moonshine and the rest. Every other model type runs on llama.cpp (ggml-org/llama.cpp, MIT) through the `llama-cpp-2` Rust crate (utilityai/llama-cpp-rs) with its `mtmd` feature. llama.cpp is built as its own libraries (DLLs) so the two engines' ggml copies never meet; the program ships as one folder, stt-server.exe with those DLLs, and self-update replaces the folder as a whole. No helper processes, no Python, and nothing that needs ONNX Runtime, PyTorch or a third runtime. Both engine versions are pinned and moved forward only after a test loads one model per role. It runs on the CPU everywhere, uses the graphics chip (Vulkan) when it can, and always says which one it actually used.
 
 **Models of every type.** It runs every kind of local model a person chooses: speech-to-text, language, vision, models that combine image, sound and text, read-aloud and embeddings. Models of different roles (dictation, language, read-aloud, embeddings) can be ready at once, one per role; where one model can fill several roles, it fills them all. It borrows existing open-source engines rather than building its own.
 
@@ -32,6 +32,7 @@ Uninstalling keeps the downloaded models; they are removed only if the person ti
 - **Magnitude** (magnitudedev/magnitude, Apache-2.0) as the engine: language models only, own GPU
   runtime ("Seismic"), not published as a library, Windows not tested on real hardware, manages
   memory itself. Its expert-handling method is borrowed (see Small machines).
+- **llama.cpp replacing transcribe-cpp for speech** (checked 2026-12-11): llama.cpp has only Parakeet's encoder inside Nemotron-3-Nano-Omni (PR #22520), with no TDT/CTC/RNN-T decoding, no Parakeet Unified, no standalone Whisper, and none of Canary, GigaAM, Moonshine, Fun-ASR, SenseVoice, MedASR, MOSS; transcribe.cpp's GGUF files do not load in llama.cpp.
 - **transcribe-cpp + llama.cpp sharing one ggml**: transcribe-cpp vendors ggml 0.20.2 (upstream
   transcribe.cpp is on 1.1.0), llama.cpp on 1.2.0; ggml has no stable ABI, so keeping several
   libraries on one ggml breaks on every update.
@@ -49,7 +50,7 @@ Uninstalling keeps the downloaded models; they are removed only if the person ti
 - **Writing our own engine**: years of work, always behind upstream.
 
 ## Sources
-llama.cpp multimodal docs (docs/multimodal.md); PRs #32722 (Parakeet), #32571 and #33135
+llama.cpp multimodal docs (docs/multimodal.md); PRs #22520 (Parakeet encoder in Nemotron-Omni), #32722 (its rel-pos fix), #32571 and #33135
 (Qwen3-ASR), #34309 (transcriptions endpoint, open), #26871, #31429, #31655, #31763 (Pocket TTS
 and `/v1/audio/speech`), #26563 (hot-expert cache, closed), issue #20757; llama-cpp-rs
 `llama-cpp-2/Cargo.toml`; transcribe.cpp `scripts/sync-ggml.sh` and `ggml/UPSTREAM`; Magnitude

@@ -2,16 +2,15 @@
 id: vision:stt-server:speech-to-text
 title: Speech-to-text models
 status: approved
-description: Dictation and transcription move from transcribe-cpp to llama.cpp once parity is shown.
+description: transcribe-cpp is the speech engine for the whole speech catalog, Parakeet Unified included.
 ---
 
 # Speech-to-text models
 
-Dictation and file transcription. Target engine: llama.cpp, which runs NVIDIA Parakeet (#32722)
-and Qwen3-ASR (#32571) through its multimodal library. Today: transcribe-cpp 0.2.3 (vendored, with
-our word-boosting patch in the Parakeet decoder) runs Parakeet TDT/CTC and Whisper.
-transcribe-cpp is retired only when llama.cpp matches it on: word accuracy, speed on CPU and
-Vulkan, live streaming over `/v1/realtime`, and word boosting (our patch ported to llama.cpp's
-Parakeet path, offered upstream). Whisper is not in llama.cpp (to confirm); until it is, Whisper
-models stay on transcribe-cpp or move to CrispASR. Dictation stays on a dedicated speech model for
-speed, even when a combined model can transcribe.
+Dictation and file transcription run on transcribe-cpp 0.2.3 (vendored, with our word-boosting
+patch in the Parakeet decoder), which runs the whole speech catalog. It is the speech engine for
+good, not a stage before llama.cpp: llama.cpp runs only a few of these families (Voxtral, Granite
+Speech, likely Qwen3-ASR and Cohere Transcribe) and none of Parakeet's decoders. Speech models
+that llama.cpp could also run stay on transcribe-cpp, so one model never runs two ways. The
+vendored copy (ggml 0.20.2) is brought up to upstream transcribe.cpp with the patch carried over.
+Dictation stays on a dedicated speech model for speed, even when a combined model can transcribe.

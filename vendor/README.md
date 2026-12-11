@@ -1,6 +1,6 @@
 # vendor
 
-Local copies of two crates.io packages, used through `[patch.crates-io]` in `Cargo.toml`:
+Local copies of three crates.io packages (llama-cpp-sys-2 is described at the end), used through `[patch.crates-io]` in `Cargo.toml`:
 
 | Folder | Package | Upstream |
 |---|---|---|
@@ -33,3 +33,44 @@ loop over scripted logits, no model). Measuring it on real clips: `examples/boos
 Replace both folders with the new packages (from `~/.cargo/registry/src/*/`, without `.cargo-ok`),
 re-apply the places marked `LOCAL PATCH (stt-server)`, and update the version in `Cargo.toml`.
 If upstream gains word boosting of its own, drop this folder and the `[patch.crates-io]` section.
+
+## llama.cpp, through llama-cpp-2
+
+`llama-cpp-2` is a normal crates.io dependency, pinned exactly in `Cargo.toml`. It builds llama.cpp
+from source as its own DLLs (feature `dynamic-link`, so `llama.dll`, `ggml.dll`, `ggml-base.dll`,
+`ggml-cpu.dll`, `ggml-vulkan.dll`, `mtmd.dll`, `llama-common.dll`), so llama.cpp's ggml 0.26.0 never
+meets the ggml 0.20.2 that `transcribe-cpp-sys` links statically into the executable.
+
+| Crate | Pinned version | Vendors |
+|---|---|---|
+| `llama-cpp-2` | `=0.1.161`, features `dynamic-link`, `vulkan`, `mtmd` (no defaults) | crates.io |
+| `llama-cpp-sys-2` | `=0.1.161`, here as `vendor/llama-cpp-sys-2` | llama.cpp commit `d81235049384534c167caea52b85a694f6103d14` (2026-10-05, "llama.cpp : bump version to 0.6.0 (#29997)"), the submodule at `utilityai/llama-cpp-rs` commit `e7af607ebd5ec2932709ef918c17cca2f9b0fce4` |
+
+`vendor/llama-cpp-sys-2` is the published package plus one change in `build.rs`, marked
+`LOCAL PATCH (stt-server)` (`windows_build_root`): the CMake build and its install prefix move to a
+short real directory, `lcs\<hash>` under `%LOCALAPPDATA%`, else `%TEMP%`, else `%USERPROFILE%`
+(`scripts/build-local.ps1` clears the first two), and the build uses Ninja when `ninja` is on `PATH`.
+The stock script fails on this machine: MSBuild's FileTracker cannot handle the paths the Vulkan shader
+generator nests (a Windows MAX_PATH limit that `LongPathsEnabled` does not lift; a junction to `OUT_DIR`
+does not help because CMake resolves it to the long real path), and with the Visual Studio generator
+on CMake 4.4 the ExternalProject steps run out of order. The libraries therefore land in that short
+directory, not under the target folder; `cargo clean` does not remove it.
+
+Things to know when building or shipping it:
+
+- Building needs LLVM's `libclang.dll` (`LIBCLANG_PATH`, bindgen) and Ninja (Visual Studio Build
+  Tools ship one); see the environment block in `AGENTS.md`.
+- The DLLs must use the dynamic C runtime. `LLAMA_STATIC_CRT=1` (or `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`)
+  gives every DLL its own CRT, and a `FILE*` that `ggml-base.dll` opens then crashes `llama.dll` when it
+  reads the model (`0xC0000409` inside `llama.dll`). The DLLs therefore import `MSVCP140.dll`, `VCRUNTIME140.dll`
+  and `VCRUNTIME140_1.dll`; the program that loads them has to find those (installed redistributable or
+  copies in the same folder).
+- On MSVC the crate's own "copy the DLLs next to the binary" step looks for `*.lib` instead of `*.dll`
+  and copies nothing. The DLLs are in `lcs\<hash>\bin` under the directory the patch picked (see above);
+  a binary that loads them needs them beside it.
+- Never call a `ggml_*` function from Rust (`src/llama_engine.rs` explains why).
+
+## Moving to a newer llama-cpp-2
+
+Copy the new `llama-cpp-sys-2` package over `vendor/llama-cpp-sys-2` (without `.cargo-ok`), re-apply the
+`LOCAL PATCH (stt-server)` function and its call, and update both pinned versions and the commit above.

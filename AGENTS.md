@@ -75,6 +75,8 @@ $env:PATH="C:\Program Files\CMake\bin;$env:PATH"
 $env:VULKAN_SDK='C:\VulkanSDK\1.4.357.0'; $env:LIB="$env:VULKAN_SDK\Lib;$env:LIB"
 $env:TRANSCRIBE_CMAKE_ARGS='-DGGML_NATIVE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
 $env:RUSTFLAGS='-C target-feature=+crt-static'
+$env:LIBCLANG_PATH='C:\Program Files\LLVM\bin'    # LLVM (libclang.dll) is a build requirement (bindgen)
+$env:PATH="C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"   # Ninja builds llama.cpp
 $env:CARGO_TARGET_DIR='D:\Users\mariu\Projects\stt-server\s'
 ```
 
@@ -98,7 +100,10 @@ scripts\build-local.ps1 -Offline   # prints binary size and SHA-256
 - On Windows, tests must drop the app and router before deleting temp dirs (file locks).
 - Run long commands with explicit timeouts and log output to a file; read the tail.
 - Audit native imports after dependency changes with `dumpbin /DEPENDENTS` (Visual Studio
-  Build Tools): only Windows system DLLs and `vulkan-1.dll` are allowed.
+  Build Tools): only Windows system DLLs, `vulkan-1.dll`, the llama.cpp DLLs and the
+  Visual C++ runtime (`MSVCP140.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) are allowed.
+  The llama.cpp DLLs and the three runtime DLLs ship in the program's folder beside the exe.
+  The llama.cpp DLLs must use the shared runtime: a static runtime crashes model loading.
 
 ## Build, test, release
 
