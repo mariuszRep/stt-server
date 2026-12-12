@@ -13,6 +13,17 @@ pub struct ApiError {
     /// Additive, optional error detail (e.g. an in-progress operation id);
     /// only serialized into the response when present.
     pub details: Option<Value>,
+    /// Set by the OpenAI-shaped routes: the error's `type`, and with it a `param` key, as the
+    /// OpenAI clients read them.
+    pub openai: Option<OpenAiFields>,
+}
+
+/// The fields an OpenAI error carries beyond `code` and `message`.
+#[derive(Debug)]
+pub struct OpenAiFields {
+    pub error_type: &'static str,
+    /// The request field the error is about.
+    pub param: Option<String>,
 }
 
 impl ApiError {
@@ -22,7 +33,24 @@ impl ApiError {
             code,
             message: message.into(),
             details: None,
+            openai: None,
         }
+    }
+
+    /// An error in OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`.
+    pub fn openai(
+        status: StatusCode,
+        error_type: &'static str,
+        code: &'static str,
+        param: Option<&str>,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(status, code, message);
+        error.openai = Some(OpenAiFields {
+            error_type,
+            param: param.map(str::to_owned),
+        });
+        error
     }
 
     pub fn with_details(mut self, details: Value) -> Self {
@@ -31,13 +59,24 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// The JSON body of the error response.
+    pub fn body(&self) -> Value {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        if let Some(openai) = &self.openai {
+            error["type"] = json!(openai.error_type);
+            error["param"] = json!(openai.param);
+        }
+        json!({"error": error})
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut error = json!({"code": self.code, "message": self.message});
-        if let Some(details) = self.details {
-            error["details"] = details;
-        }
-        (self.status, Json(json!({"error": error}))).into_response()
+        (self.status, Json(self.body())).into_response()
     }
 }
 
@@ -141,6 +180,24 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["error"].get("details").is_none());
         assert_eq!(body["error"]["code"], "bad");
+    }
+
+    #[tokio::test]
+    async fn openai_errors_carry_type_and_param() {
+        let error = ApiError::openai(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("logprobs"),
+            "nope",
+        );
+        let response = error.into_response();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["param"], "logprobs");
+        assert_eq!(body["error"]["code"], "unsupported_parameter");
+        assert_eq!(body["error"]["message"], "nope");
     }
 
     #[tokio::test]

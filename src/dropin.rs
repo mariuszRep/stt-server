@@ -678,6 +678,7 @@ mod tests {
             name: "Fake Model".to_owned(),
             architecture: "whisper".to_owned(),
             family: "fake".to_owned(),
+            role: Default::default(),
             parameters: None,
             description: None,
             base_model: None,

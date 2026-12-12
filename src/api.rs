@@ -22,7 +22,7 @@ use crate::app::App;
 use crate::audio::decode_wav;
 use crate::auth::{authorize, authorized, AccessLevel};
 use crate::capabilities::{catalog_mismatch, EffectiveCaps};
-use crate::catalog::{add_catalog_text, capability_matrix, catalog_model, model_view};
+use crate::catalog::{add_catalog_text, capability_matrix, catalog_model, model_view, ModelRole};
 use crate::download::install_model;
 use crate::dropin::run_refresh;
 use crate::engine::{load_engine, BackendDiagnostic, CancelWhenDropped, LoadedModel};
@@ -605,7 +605,7 @@ fn custom_model_view(installed: &crate::store::InstalledFile) -> Value {
         "needs_verification": installed.needs_verification,
         "file_path": installed.path.to_string_lossy(),
     });
-    registry::label_speech_row(&mut view, &installed.id);
+    registry::label_row(&mut view, ModelRole::Dictation, &installed.id);
     view
 }
 
@@ -787,7 +787,11 @@ fn openai_model_entry(app: &App, id: &str, default_id: Option<&str>) -> ApiResul
     if let Some(model) = catalog_model {
         add_catalog_text(&mut entry, model);
     }
-    registry::label_speech_row(&mut entry, id);
+    registry::label_row(
+        &mut entry,
+        catalog_model.map_or(ModelRole::Dictation, |model| model.role),
+        id,
+    );
     Ok(entry)
 }
 
@@ -844,6 +848,18 @@ pub async fn openai_model_by_id(
     }
     let default_id = selected_id(&app)?;
     Ok(Json(openai_model_entry(&app, &id, default_id.as_deref())?))
+}
+
+/// A language model serves chat completions only: the dictation routes refuse it.
+fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
+    match catalog_model(app, id) {
+        Ok(model) if model.role == ModelRole::Language => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "model_not_speech",
+            "This is a language model; it serves /v1/chat/completions, not speech-to-text",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// True when `id` is either a known catalog model, or an installed custom
@@ -973,6 +989,7 @@ pub async fn select_model(
         .with_details(json!({"model": status.model_id, "elapsed_ms": status.elapsed_ms()})));
     }
     known_or_installed(&app, &id)?;
+    require_dictation_model(&app, &id)?;
     let installed = installed_file(&app, &id)?.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1040,7 +1057,13 @@ pub async fn remove_model(
             ));
         }
     }
-    if selected_id(&app)?.as_deref() == Some(id.as_str()) {
+    let language_loaded = app
+        .language
+        .lock()
+        .map_err(internal)?
+        .as_ref()
+        .is_some_and(|language| language.id == id);
+    if language_loaded || selected_id(&app)?.as_deref() == Some(id.as_str()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "model_in_use",
@@ -1399,6 +1422,7 @@ pub(crate) async fn bind_or_swap_model(
     BackendDiagnostic,
     EffectiveCaps,
 )> {
+    require_dictation_model(app, target)?;
     let mut waited = Duration::ZERO;
     loop {
         {
@@ -1955,6 +1979,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/readiness", get(readiness))
         .route("/v1/models", get(openai_models))
         .route("/v1/models/{id}", get(openai_model_by_id))
+        .route(
+            "/v1/chat/completions",
+            post(crate::chat_api::chat_completions).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/v1/audio/transcriptions",
             post(transcriptions).layer(DefaultBodyLimit::max(40 * 1024 * 1024)),

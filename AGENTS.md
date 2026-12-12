@@ -46,6 +46,9 @@ workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visi
 - `src/subtitles.rs` — SRT and WebVTT rendering for `response_format=srt|vtt` (pure; cues come from `format.rs`)
 - `src/download.rs`, `src/import.rs`, `src/verify.rs`, `src/dropin.rs`, `src/gguf_probe.rs`
 - `src/queue.rs`, `src/engine.rs` — inference queue and model load/swap
+- `src/chat.rs` (chat completions request checks and response shapes), `src/chat_api.rs` (the route,
+  the language-model slot, streaming), `src/llama_chat.rs` (the generation loop over llama.cpp's own
+  chat code, wrapped in `vendor/llama-cpp-sys-2/wrapper_chat.*`), `src/llama_engine.rs` (load)
 - `src/realtime.rs` — live streaming transcription over WebSocket (`GET /v1/realtime`)
 - `src/vad.rs` — offline speech detection (`POST /v1/audio/vad`): pure-Rust Silero v5 forward pass,
   weights in `assets/silero_v5_16k.f32` (exported by `scripts/export_silero_weights.py`; golden
@@ -62,7 +65,8 @@ workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visi
 - `src/auth.rs` access levels; `src/network.rs` network modes; `src/selfupdate.rs` updates;
   `src/model_cli.rs` CLI model commands over the API
 - `tests/` — tests that run the real compiled binary
-- `catalog/` — Handy catalog copy (byte-identical, with `SOURCE.md`)
+- `catalog/` — Handy catalog copy (byte-identical, with `SOURCE.md`) and `language-models.json`
+  (this project's own entries for language models)
 - `scripts/build-local.ps1` (static release build), `scripts/bench_corpus.py` (corpus bench),
   `scripts/catalog_sweep.py` (unattended every-model check, one model on disk at a time)
 
@@ -95,6 +99,9 @@ scripts\build-local.ps1 -Offline   # prints binary size and SHA-256
   before tagging a release.
 - Real-model checks use a temporary `--data-dir` and a spare port (54400+), never the user's
   real data folders. Stop every server you start (`stt-server stop --data-dir <dir>`).
+- Language-model tests (`tests/chat_completions.rs`, `tests/llama_engine.rs`) run when
+  `STT_TEST_LLM_GGUF` names a chat GGUF whose template takes tools (read only; Qwen3 4B Instruct
+  works); without it they skip. Never run them while the Stanzo app is running (one graphics chip).
 - Never install the Windows Service or change system settings yourself; give the user the
   commands to run in an admin terminal.
 - On Windows, tests must drop the app and router before deleting temp dirs (file locks).

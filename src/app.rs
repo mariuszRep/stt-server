@@ -13,7 +13,15 @@ use uuid::Uuid;
 use crate::capabilities::EffectiveCaps;
 use crate::catalog::{Catalog, CatalogInfo, CatalogModel};
 use crate::engine::{caps_for, load_engine, spawn_tracked_load, LoadedModel, LoadingStatus};
+use crate::llama_engine::LlamaEngine;
 use crate::queue::InferenceQueue;
+
+/// The language model that is ready: one per role, so a request for another language model
+/// replaces it, and nothing else does.
+pub struct LoadedLanguage {
+    pub id: String,
+    pub engine: LlamaEngine,
+}
 
 pub struct App {
     pub catalog: Vec<CatalogModel>,
@@ -34,6 +42,8 @@ pub struct App {
     /// blocking the request or answering as if no model were selected at
     /// all. See `engine::spawn_tracked_load`.
     pub loading: Arc<Mutex<Option<LoadingStatus>>>,
+    /// The language model that chat completions run on; loaded by the first request that names it.
+    pub language: Mutex<Option<LoadedLanguage>>,
     /// Live (loaded-model) capability view cached per model id, the moment it
     /// is loaded -- by the startup reload below, by `select_model` (setting
     /// the default), or by an on-demand per-request swap in
@@ -663,7 +673,9 @@ pub fn open_app_at_full(
     bind_overrides: BindOverrides,
     network_override: Option<crate::network::NetworkMode>,
 ) -> Result<Arc<App>, Box<dyn Error>> {
-    let catalog: Catalog = serde_json::from_str(include_str!("../catalog/handy-2026-08-17.json"))?;
+    let mut catalog: Catalog =
+        serde_json::from_str(include_str!("../catalog/handy-2026-08-17.json"))?;
+    catalog.models.extend(crate::catalog::language_models()?);
     fs::create_dir_all(data_dir.join("models"))?;
     fs::create_dir_all(data_dir.join("staging"))?;
     let token = token_file(&data_dir)?;
@@ -818,6 +830,7 @@ pub fn open_app_at_full(
         db: Mutex::new(db),
         loaded,
         loading,
+        language: Mutex::new(None),
         live_caps,
         data_dir,
         token,

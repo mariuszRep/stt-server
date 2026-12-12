@@ -217,6 +217,27 @@ impl InferenceQueue {
         Ok(permit)
     }
 
+    /// Whether a live dictation turn is waiting for the slot.
+    pub fn interactive_waiting(&self) -> bool {
+        !lock(&self.state).interactive.is_empty()
+    }
+
+    /// For a long run (a chat generation) that holds `permit` and calls this between its steps: when
+    /// an interactive request is waiting, the slot goes to it at once and the run waits for its
+    /// turn again, behind whatever else is queued.
+    pub async fn yield_to_interactive(
+        &self,
+        permit: InferencePermit,
+    ) -> Result<InferencePermit, QueueError> {
+        if !self.interactive_waiting() {
+            return Ok(permit);
+        }
+        drop(permit);
+        self.acquire(Priority::Normal, None, None)
+            .await
+            .map(|(permit, _)| permit)
+    }
+
     /// Join the queue for a transcription slot. Returns the held permit and
     /// how many milliseconds this call spent waiting for it. `max_waiting`
     /// and `wait_timeout` of `None` mean unbounded/no-deadline.
@@ -355,6 +376,58 @@ mod tests {
             handle.await.unwrap();
         }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_long_run_gives_the_slot_to_an_interactive_request_between_steps() {
+        let queue = Arc::new(InferenceQueue::new());
+        let (mut permit, _) = queue.acquire(Priority::Normal, None, None).await.unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let dictation = {
+            let (queue, log) = (queue.clone(), log.clone());
+            tokio::spawn(async move {
+                let (permit, _) = queue
+                    .acquire(Priority::Interactive, None, None)
+                    .await
+                    .unwrap();
+                log.lock().unwrap().push("dictation");
+                drop(permit);
+            })
+        };
+        while !queue.interactive_waiting() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The run is mid-way: it finishes this step, then yields before the next one.
+        log.lock().unwrap().push("step 1");
+        permit = queue.yield_to_interactive(permit).await.unwrap();
+        log.lock().unwrap().push("step 2");
+        drop(permit);
+        dictation.await.unwrap();
+
+        assert_eq!(*log.lock().unwrap(), vec!["step 1", "dictation", "step 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_keeps_the_slot_when_nobody_interactive_waits() {
+        let queue = Arc::new(InferenceQueue::new());
+        let (permit, _) = queue.acquire(Priority::Normal, None, None).await.unwrap();
+        let normal = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.acquire(Priority::Normal, None, None).await })
+        };
+        while queue.waiting_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let permit = queue.yield_to_interactive(permit).await.unwrap();
+        assert_eq!(
+            queue.waiting_count(),
+            1,
+            "a normal waiter does not take the slot"
+        );
+        drop(permit);
+        normal.await.unwrap().unwrap();
     }
 
     #[tokio::test]

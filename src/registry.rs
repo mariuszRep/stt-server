@@ -9,7 +9,7 @@
 //! Two shapes come out of here:
 //!
 //! - **labels** added to the existing snake_case rows of `GET /models/manage` and `GET /v1/models`
-//!   ([`label_speech_row`]), so a client reads `kind`, `provider`, `ref`, `locality`, `tasks` and
+//!   ([`label_row`]), so a client reads `kind`, `provider`, `ref`, `locality`, `tasks` and
 //!   `privacy` instead of deriving them; nothing existing changes;
 //! - **registry entries** ([`document`], `GET /v1/registry`): the SDK's `ModelEntry` and
 //!   `ModelState` shapes (camelCase, nested `local`, `editorial`), built from those same rows, so
@@ -17,7 +17,7 @@
 
 use serde_json::{json, Value};
 
-use crate::catalog::CatalogInfo;
+use crate::catalog::{CatalogInfo, ModelRole};
 
 /// The provider id of everything this server serves.
 pub const PROVIDER: &str = "stt-server";
@@ -26,6 +26,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 const SPEECH: &str = "speech";
 const SPEECH_TASKS: [&str; 1] = ["speech-to-text"];
+const LLM: &str = "llm";
+const LLM_TASKS: [&str; 1] = ["text-to-text"];
 
 /// `kind/provider/id`, the one string that names a model.
 fn model_ref(kind: &str, id: &str) -> String {
@@ -42,9 +44,15 @@ fn label(row: &mut Value, kind: &str, tasks: &[&str], id: &str) {
     row["privacy"] = json!({"sends": []});
 }
 
-/// Labels a speech model's row (a catalog model, a drop-in, a `/v1/models` entry) with its registry identity.
-pub fn label_speech_row(row: &mut Value, id: &str) {
-    label(row, SPEECH, &SPEECH_TASKS, id);
+/// Labels a model's row (a catalog model, a drop-in, a `/v1/models` entry) with its registry
+/// identity, and with the `type` and `roles` that say what it is for.
+pub fn label_row(row: &mut Value, role: ModelRole, id: &str) {
+    match role {
+        ModelRole::Dictation => label(row, SPEECH, &SPEECH_TASKS, id),
+        ModelRole::Language => label(row, LLM, &LLM_TASKS, id),
+    }
+    row["type"] = json!(role.model_type());
+    row["roles"] = json!([role.as_str()]);
 }
 
 /// Copies the non-null `from` field of `row` to `to` on `entry`.
@@ -363,7 +371,7 @@ mod tests {
     #[test]
     fn labels_name_a_speech_row_by_its_reference() {
         let mut row = json!({"id": "custom-whisper-ab12cd34"});
-        label_speech_row(&mut row, "custom-whisper-ab12cd34");
+        label_row(&mut row, ModelRole::Dictation, "custom-whisper-ab12cd34");
         assert_eq!(
             row,
             json!({
@@ -374,8 +382,21 @@ mod tests {
                 "locality": "local",
                 "tasks": ["speech-to-text"],
                 "privacy": {"sends": []},
+                "type": "speech",
+                "roles": ["dictation"],
             })
         );
+    }
+
+    #[test]
+    fn labels_name_a_language_row_by_its_role() {
+        let mut row = json!({"id": "qwen3-0.6b"});
+        label_row(&mut row, ModelRole::Language, "qwen3-0.6b");
+        assert_eq!(row["kind"], "llm");
+        assert_eq!(row["ref"], "llm/stt-server/qwen3-0.6b");
+        assert_eq!(row["tasks"], json!(["text-to-text"]));
+        assert_eq!(row["type"], "language");
+        assert_eq!(row["roles"], json!(["language"]));
     }
 
     #[test]

@@ -20,6 +20,8 @@ include = [
     "wrapper.h",
     "wrapper_common.h",
     "wrapper_common.cpp",
+    "wrapper_chat.h",
+    "wrapper_chat.cpp",
     "wrapper_utils.h",
     "wrapper_mtmd.h",
     "build.rs",

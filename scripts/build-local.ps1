@@ -25,8 +25,23 @@ if ($Offline) { $arguments += '--offline' }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $binary = Join-Path $env:CARGO_TARGET_DIR 'release\stt-server.exe'
+$folder = Split-Path $binary
+
+# The language-model engine is llama.cpp as DLLs (a static link of it crashes loading models). The vendored
+# llama-cpp-sys-2 build step copies them beside the exe; they use the shared Visual C++ runtime, which is
+# copied here from the system, so the exe starts on a machine that never installed the redistributable.
+$llamaLibraries = 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll', 'llama.dll', 'llama-common.dll', 'mtmd.dll'
+$runtimeLibraries = 'MSVCP140.dll', 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll'
+foreach ($name in $llamaLibraries) {
+    if (-not (Test-Path (Join-Path $folder $name))) { throw "$name is not beside stt-server.exe in $folder; the llama.cpp build did not place it" }
+}
+foreach ($name in $runtimeLibraries) {
+    Copy-Item (Join-Path ([Environment]::SystemDirectory) $name) (Join-Path $folder $name) -Force
+}
+
 $file = Get-Item $binary
 $checksum = (Get-FileHash $binary -Algorithm SHA256).Hash
 Write-Output "Binary: $($file.FullName)"
 Write-Output "Bytes: $($file.Length)"
 Write-Output "SHA256: $checksum"
+Write-Output "Libraries beside it: $($llamaLibraries + $runtimeLibraries -join ', ')"

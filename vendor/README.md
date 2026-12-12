@@ -43,18 +43,31 @@ meets the ggml 0.20.2 that `transcribe-cpp-sys` links statically into the execut
 
 | Crate | Pinned version | Vendors |
 |---|---|---|
-| `llama-cpp-2` | `=0.1.161`, features `dynamic-link`, `vulkan`, `mtmd` (no defaults) | crates.io |
+| `llama-cpp-2` | `=0.1.161`, features `common`, `dynamic-link`, `vulkan`, `mtmd` (no defaults) | crates.io |
 | `llama-cpp-sys-2` | `=0.1.161`, here as `vendor/llama-cpp-sys-2` | llama.cpp commit `d81235049384534c167caea52b85a694f6103d14` (2026-10-05, "llama.cpp : bump version to 0.6.0 (#29997)"), the submodule at `utilityai/llama-cpp-rs` commit `e7af607ebd5ec2932709ef918c17cca2f9b0fce4` |
 
-`vendor/llama-cpp-sys-2` is the published package plus one change in `build.rs`, marked
-`LOCAL PATCH (stt-server)` (`windows_build_root`): the CMake build and its install prefix move to a
-short real directory, `lcs\<hash>` under `%LOCALAPPDATA%`, else `%TEMP%`, else `%USERPROFILE%`
-(`scripts/build-local.ps1` clears the first two), and the build uses Ninja when `ninja` is on `PATH`.
-The stock script fails on this machine: MSBuild's FileTracker cannot handle the paths the Vulkan shader
-generator nests (a Windows MAX_PATH limit that `LongPathsEnabled` does not lift; a junction to `OUT_DIR`
-does not help because CMake resolves it to the long real path), and with the Visual Studio generator
-on CMake 4.4 the ExternalProject steps run out of order. The libraries therefore land in that short
-directory, not under the target folder; `cargo clean` does not remove it.
+`vendor/llama-cpp-sys-2` is the published package plus three changes, each marked `LOCAL PATCH (stt-server)`:
+
+1. `build.rs`, `windows_build_root`: the CMake build and its install prefix move to a short real directory,
+   `lcs\<hash>` under `%LOCALAPPDATA%`, else `%TEMP%`, else `%USERPROFILE%` (`scripts/build-local.ps1` clears
+   the first two), and the build uses Ninja when `ninja` is on `PATH`. The stock script fails on this machine:
+   MSBuild's FileTracker cannot handle the paths the Vulkan shader generator nests (a Windows MAX_PATH limit that
+   `LongPathsEnabled` does not lift; a junction to `OUT_DIR` does not help because CMake resolves it to the long
+   real path), and with the Visual Studio generator on CMake 4.4 the ExternalProject steps run out of order. The
+   libraries therefore land in that short directory, not under the target folder; `cargo clean` does not remove it.
+2. `build.rs`, `extract_lib_assets` and `place_asset`: on MSVC the crate's own "copy the DLLs next to the binary"
+   step looked for `*.lib` and copied nothing, and it hard-linked (which cannot cross drives and never replaced a
+   stale file). It now finds the `*.dll` files and copies them into `<target>\<profile>`, `examples` and `deps`
+   (so `cargo test` finds them too). `scripts/build-local.ps1` checks that they are beside the exe.
+3. `wrapper_chat.h`, `wrapper_chat.cpp` (new, built with the `common` feature, included from `wrapper.h`):
+   llama.cpp's own chat code behind a small C interface, `llama_rs_chat_*`. `llama-cpp-2` 0.1.161 exposes from
+   `common` only the JSON-schema-to-grammar converter, lazy-grammar samplers, parameter fitting and speculative
+   decoding; it does **not** expose `common_chat_templates_*`, `common_chat_parse` (the tool-call and reasoning
+   parsers) or `common_sampler`, and its `LlamaModel` and `LlamaContext` hide the raw pointers. The wrapper calls
+   exactly what `llama-server` calls for a chat completion (`common_chat_templates_init/apply`,
+   `common_chat_msgs_parse_oaicompat`, `common_chat_tools_parse_oaicompat`, `common_chat_parse` with the PEG
+   parser, `common_chat_msg_diff`, and `common_sampler_*` with the lazy grammar and trigger tokens). No parser is
+   written here. `src/llama_chat.rs` drives it; `src/llama_engine.rs` holds the model.
 
 Things to know when building or shipping it:
 
@@ -65,9 +78,11 @@ Things to know when building or shipping it:
   reads the model (`0xC0000409` inside `llama.dll`). The DLLs therefore import `MSVCP140.dll`, `VCRUNTIME140.dll`
   and `VCRUNTIME140_1.dll`; the program that loads them has to find those (installed redistributable or
   copies in the same folder).
-- On MSVC the crate's own "copy the DLLs next to the binary" step looks for `*.lib` instead of `*.dll`
-  and copies nothing. The DLLs are in `lcs\<hash>\bin` under the directory the patch picked (see above);
-  a binary that loads them needs them beside it.
+- The DLLs are built in `lcs\<hash>\bin` under the directory the patch picked and copied beside the binary
+  (patch 2). A program that ships the exe ships them with it, plus the three runtime DLLs (`scripts/build-local.ps1`
+  copies those from `System32`; `whisper-vibes/scripts/stage-stt-runtime.mjs` stages all ten beside the sidecar).
+- The wrapper is compiled with the program's static runtime (`/MT`) while the DLLs use `/MD`; only plain C types,
+  `char*` strings freed by the wrapper's own `free` function, and no C++ exception cross that boundary.
 - Never call a `ggml_*` function from Rust (`src/llama_engine.rs` explains why).
 
 ## Moving to a newer llama-cpp-2

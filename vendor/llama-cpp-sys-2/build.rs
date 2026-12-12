@@ -211,11 +211,13 @@ fn extract_lib_assets(out_dir: &Path, target_os: &TargetOs) -> Vec<PathBuf> {
         _ => "lib",
     };
     let libs_dir = out_dir.join(shared_libs_dir);
-    let pattern = libs_dir.join(format!(
-        "{}*{}",
-        lib_prefix(target_os, true),
-        lib_suffix(target_os, true)
-    ));
+    // LOCAL PATCH (stt-server): on Windows `bin` holds `.dll` files; the stock suffix is `.lib`,
+    // which matched nothing, so no DLL was ever copied.
+    let suffix = match target_os {
+        TargetOs::Windows(_) => ".dll",
+        _ => lib_suffix(target_os, true),
+    };
+    let pattern = libs_dir.join(format!("{}*{}", lib_prefix(target_os, true), suffix));
     debug_log!("Extract lib assets {}", pattern.display());
     let mut files = Vec::new();
 
@@ -229,6 +231,21 @@ fn extract_lib_assets(out_dir: &Path, target_os: &TargetOs) -> Vec<PathBuf> {
     }
 
     files
+}
+
+/// LOCAL PATCH (stt-server): puts a copy of a built library at `dst`, replacing the one an earlier
+/// build left there (the stock script hard-linked only when `dst` was missing, so a rebuilt library
+/// never replaced a stale one, and a hard link cannot cross drives). A library that a running
+/// program holds cannot be replaced and stays, with a warning.
+fn place_asset(asset: &Path, dst: &Path) {
+    debug_log!("COPY {} TO {}", asset.display(), dst.display());
+    if let Err(error) = std::fs::copy(asset, dst) {
+        println!(
+            "cargo:warning=llama-cpp-sys-2: could not copy {} to {}: {error}",
+            asset.display(),
+            dst.display()
+        );
+    }
 }
 
 fn library_file_exists(
@@ -751,6 +768,8 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=wrapper_common.h");
     println!("cargo:rerun-if-changed=wrapper_common.cpp");
+    println!("cargo:rerun-if-changed=wrapper_chat.h");
+    println!("cargo:rerun-if-changed=wrapper_chat.cpp");
     println!("cargo:rerun-if-changed=wrapper_utils.h");
     println!("cargo:rerun-if-changed=wrapper_mtmd.h");
 
@@ -761,6 +780,8 @@ fn main() {
         common_wrapper_build
             .cpp(true)
             .file("wrapper_common.cpp")
+            // LOCAL PATCH (stt-server): llama.cpp's chat code behind C functions.
+            .file("wrapper_chat.cpp")
             .include(&llama_src)
             .include(llama_src.join("common"))
             .include(llama_src.join("include"))
@@ -1588,30 +1609,16 @@ fn main() {
     if build_shared_libs {
         let libs_assets = extract_lib_assets(&out_dir, &target_os);
         for asset in libs_assets {
-            let asset_clone = asset.clone();
-            let filename = asset_clone.file_name().unwrap();
-            let filename = filename.to_str().unwrap();
-            let dst = target_dir.join(filename);
-            debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-            if !dst.exists() {
-                std::fs::hard_link(asset.clone(), dst).unwrap();
-            }
+            let filename = asset.file_name().unwrap();
+            place_asset(&asset, &target_dir.join(filename));
 
             // Copy DLLs to examples as well
             if target_dir.join("examples").exists() {
-                let dst = target_dir.join("examples").join(filename);
-                debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-                if !dst.exists() {
-                    std::fs::hard_link(asset.clone(), dst).unwrap();
-                }
+                place_asset(&asset, &target_dir.join("examples").join(filename));
             }
 
             // Copy DLLs to target/profile/deps as well for tests
-            let dst = target_dir.join("deps").join(filename);
-            debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-            if !dst.exists() {
-                std::fs::hard_link(asset.clone(), dst).unwrap();
-            }
+            place_asset(&asset, &target_dir.join("deps").join(filename));
         }
     }
 }

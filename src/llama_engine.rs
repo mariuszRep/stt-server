@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -22,13 +22,29 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_sys_2::ggml_log_level;
 
 use crate::engine::{BackendDiagnostic, Engine, EngineInput, MemoryReport};
+use crate::llama_chat::ChatTemplates;
 
 /// More layers than any model has: llama.cpp puts every layer on the device.
 const ALL_LAYERS: u32 = 999;
 
+/// A model loaded in llama.cpp with what chat completions need beside it.
+pub struct LoadedLlama {
+    // Declared first so the templates go before the model they were made from.
+    pub(crate) templates: ChatTemplates,
+    pub(crate) model: LlamaModel,
+    pub diagnostic: BackendDiagnostic,
+}
+
 #[derive(Default)]
 pub struct LlamaEngine {
-    loaded: Option<(LlamaModel, BackendDiagnostic)>,
+    loaded: Option<Arc<LoadedLlama>>,
+}
+
+impl LlamaEngine {
+    /// The loaded model, shared with a request that runs while the engine stays where it is.
+    pub fn loaded(&self) -> Option<Arc<LoadedLlama>> {
+        self.loaded.clone()
+    }
 }
 
 impl Engine for LlamaEngine {
@@ -40,7 +56,7 @@ impl Engine for LlamaEngine {
             if backend.supports_gpu_offload() {
                 match load_model(backend, path, ALL_LAYERS) {
                     Ok((model, log)) if places_weights_on_vulkan(&log) => {
-                        return Ok(self.keep(model, "Vulkan", None));
+                        return self.keep(model, "Vulkan", None);
                     }
                     Ok(_) => {
                         fallback_reason =
@@ -53,7 +69,7 @@ impl Engine for LlamaEngine {
             }
         }
         let (model, _) = load_model(backend, path, 0)?;
-        Ok(self.keep(model, "CPU", fallback_reason))
+        self.keep(model, "CPU", fallback_reason)
     }
 
     fn unload(&mut self) {
@@ -64,15 +80,15 @@ impl Engine for LlamaEngine {
         let EngineInput::Prompt { text, max_tokens } = input else {
             return Err("llama.cpp runs text prompts only".to_owned());
         };
-        let (model, _) = self.loaded.as_ref().ok_or("no model is loaded")?;
-        generate(model, text, max_tokens)
+        let loaded = self.loaded.as_ref().ok_or("no model is loaded")?;
+        generate(&loaded.model, text, max_tokens)
     }
 
     fn memory(&self) -> Option<MemoryReport> {
-        let (model, diagnostic) = self.loaded.as_ref()?;
+        let loaded = self.loaded.as_ref()?;
         Some(MemoryReport {
-            backend: diagnostic.observed_backend.clone(),
-            model_bytes: Some(model.size()),
+            backend: loaded.diagnostic.observed_backend.clone(),
+            model_bytes: Some(loaded.model.size()),
             device_free_bytes: None,
         })
     }
@@ -84,13 +100,17 @@ impl LlamaEngine {
         model: LlamaModel,
         observed_backend: &str,
         fallback_reason: Option<String>,
-    ) -> BackendDiagnostic {
+    ) -> Result<BackendDiagnostic, String> {
         let diagnostic = BackendDiagnostic {
             observed_backend: observed_backend.to_owned(),
             fallback_reason,
         };
-        self.loaded = Some((model, diagnostic.clone()));
-        diagnostic
+        self.loaded = Some(Arc::new(LoadedLlama {
+            templates: ChatTemplates::new(&model)?,
+            model,
+            diagnostic: diagnostic.clone(),
+        }));
+        Ok(diagnostic)
     }
 }
 
