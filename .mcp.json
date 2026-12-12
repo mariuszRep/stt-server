@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "workspace-graph": {
+      "command": "${LOCALAPPDATA}/WorkspaceGraph/bin/workspace-graph.exe",
+      "args": ["connect"]
+    }
+  }
+}

@@ -69,13 +69,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release delete "candidate-${{ inputs.sha }}" --yes --cleanup-tag
 
-      - name: Checkout integration branch
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: voice-typer-windows
+          ref: main
           path: source
 
-      - name: Bump to the next patch version on the integration branch
+      - name: Bump to the next patch version on main
         working-directory: source
         run: |
           set -euo pipefail
@@ -89,4 +89,4 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "chore: bump version to ${next} (post-release)"
-          git push origin voice-typer-windows
+          git push origin main

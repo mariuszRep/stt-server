@@ -19,13 +19,13 @@ workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visi
 ## Repository
 
 - `mariuszRep/stt-server`, checked out as `Projects/stt-server` beside `Projects/stanzo` (the
-  workspace) on the integration branch `voice-typer-windows` (see `../stanzo/AGENTS.md` for the
+  workspace); `main` is production, each goal has its own `feature/<goal-name>` branch (see `../stanzo/AGENTS.md` for the
   branch rules and the cross-repo train).
 - This code was first developed under the working name `stt-server-next` and took over this repository at 0.3.0. The
   earlier provider-based server is preserved at tag `legacy-provider-final` and branch
   `legacy`; the previous `main` at tag `legacy-main-final`. Its releases (up to v0.2.10) are
   untouched. Do not delete those refs.
-- Do not create other branches, force-push, rebase, or amend.
+- Do not force-push, rebase, or amend.
 - Current names: executable `stt-server.exe`; Windows service `OpenVibeSttServer` (display name `STT Server`; renamed from `OpenVibeSttNext` in 0.3.2: `service install` migrates and `service uninstall` removes a legacy one); autostart
   value `OpenVibeSttServer`; per-user data `%LOCALAPPDATA%\OpenVibeAI\STT Server`; machine-wide
   program `%ProgramFiles%\OpenVibeAI\STT Server`, data `%ProgramData%\OpenVibeAI\STT Server`.
