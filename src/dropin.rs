@@ -529,7 +529,17 @@ fn set_progress_items(app: &App, operation_id: &str, done: u64, total: u64) -> R
 pub async fn run_refresh(app: Arc<App>, operation_id: String) {
     let _ = update_operation_with_code(&app, &operation_id, "running", None, None, 0);
 
-    let configured = match store::user_models_dir_setting(&app) {
+    let ollama_app = app.clone();
+    let ollama = tokio::task::spawn_blocking(move || crate::ollama::sync_models_dir(&ollama_app))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|synced| synced)
+        .unwrap_or_else(|reason| crate::ollama::Synced {
+            unsupported: vec![json!({"path": "ollama", "reason": reason, "retryable": true})],
+            ..Default::default()
+        });
+
+    let configured = match store::models_dir(&app) {
         Ok(value) => value,
         Err(error) => {
             let _ = update_operation_with_code(
@@ -543,10 +553,7 @@ pub async fn run_refresh(app: Arc<App>, operation_id: String) {
             return;
         }
     };
-    let dir = configured
-        .map(PathBuf::from)
-        .or_else(crate::app::default_user_models_dir);
-    let Some(dir) = dir else {
+    let Some(dir) = configured else {
         let _ = update_operation_with_code(
             &app,
             &operation_id,
@@ -565,7 +572,16 @@ pub async fn run_refresh(app: Arc<App>, operation_id: String) {
     };
 
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            for (list, items) in [
+                ("registered", ollama.registered),
+                ("unsupported", ollama.unsupported),
+                ("removed", ollama.removed),
+            ] {
+                if let Some(list) = value[list].as_array_mut() {
+                    list.extend(items);
+                }
+            }
             let _ = store::set_operation_result(&app, &operation_id, &value);
             let _ = update_operation_with_code(&app, &operation_id, "completed", None, None, 0);
         }
@@ -678,6 +694,7 @@ mod tests {
             name: "Fake Model".to_owned(),
             architecture: "whisper".to_owned(),
             family: "fake".to_owned(),
+            role: Default::default(),
             parameters: None,
             description: None,
             base_model: None,

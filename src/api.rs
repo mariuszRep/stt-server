@@ -22,7 +22,10 @@ use crate::app::App;
 use crate::audio::decode_wav;
 use crate::auth::{authorize, authorized, AccessLevel};
 use crate::capabilities::{catalog_mismatch, EffectiveCaps};
-use crate::catalog::{add_catalog_text, capability_matrix, catalog_model, model_view};
+use crate::catalog::{
+    add_catalog_text, capability_matrix, catalog_model, language_capabilities, model_view,
+    ModelRole,
+};
 use crate::download::install_model;
 use crate::dropin::run_refresh;
 use crate::engine::{load_engine, BackendDiagnostic, CancelWhenDropped, LoadedModel};
@@ -34,16 +37,15 @@ use crate::registry;
 use crate::run_plan::{plan as build_plan, Endpoint, ParsedRequest};
 use crate::store::{
     all_installed, backend_preference, installed_file, is_valid_cors_origin, selected_id,
-    user_models_dir_setting, SOURCE_USER_FOLDER,
+    SOURCE_OLLAMA,
 };
 use crate::verify::verify_model;
 
 pub async fn get_config(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     authorized(&headers, &app)?;
     let limits = crate::store::runtime_limits(&app)?;
-    let user_models_dir = user_models_dir_setting(&app)?.or_else(|| {
-        crate::app::default_user_models_dir().map(|path| path.to_string_lossy().into_owned())
-    });
+    let user_models_dir =
+        crate::store::models_dir(&app)?.map(|path| path.to_string_lossy().into_owned());
     let (stored_bind_host, stored_bind_port) = crate::store::bind_settings(&app)?;
     let stored_network_mode = crate::store::network_mode_setting(&app)?;
     Ok(Json(json!({
@@ -87,8 +89,8 @@ pub struct ConfigPatch {
     queue_wait_timeout_ms: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     inference_timeout_ms: Option<Option<i64>>,
-    /// The drop-in models folder (see "Drop-in models and refresh"). Must be
-    /// an absolute, existing directory, else 400 `invalid_user_models_dir`.
+    /// The models folder (see "Drop-in models and refresh"): `ollama`, `default` or an absolute,
+    /// existing directory, else 400 `invalid_user_models_dir`.
     user_models_dir: Option<String>,
     /// Stored bind host/port (phase 1a). Takes effect on the next server
     /// start; a running process keeps its current bind.
@@ -173,16 +175,14 @@ pub async fn patch_config(
         ),
         None => None,
     };
-    if let Some(dir) = &patch.user_models_dir {
-        let path = std::path::Path::new(dir);
-        if !path.is_absolute() || !path.is_dir() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_user_models_dir",
-                "user_models_dir must be an absolute, existing directory",
-            ));
-        }
-    }
+    let models_dir = patch
+        .user_models_dir
+        .as_deref()
+        .map(crate::store::resolve_models_dir)
+        .transpose()
+        .map_err(|reason| {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_user_models_dir", reason)
+        })?;
     if let Some(host) = &patch.bind_host {
         if !crate::store::validate_bind_host(host) {
             return Err(ApiError::new(
@@ -231,13 +231,23 @@ pub async fn patch_config(
             response.insert("cors_allowed_origins".to_owned(), json!(origins));
             restart_required = true;
         }
-        if let Some(dir) = &patch.user_models_dir {
-            db.execute(
-                "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![crate::store::SETTING_USER_MODELS_DIR, dir],
-            )
+        if let Some(dir) = &models_dir {
+            let stored = dir.as_ref().map(|dir| dir.to_string_lossy().into_owned());
+            match &stored {
+                Some(dir) => db.execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![crate::store::SETTING_USER_MODELS_DIR, dir],
+                ),
+                None => db.execute(
+                    "DELETE FROM settings WHERE key=?1",
+                    params![crate::store::SETTING_USER_MODELS_DIR],
+                ),
+            }
             .map_err(internal)?;
-            response.insert("user_models_dir".to_owned(), json!(dir));
+            let shown = stored.or_else(|| {
+                crate::app::default_user_models_dir().map(|dir| dir.to_string_lossy().into_owned())
+            });
+            response.insert("user_models_dir".to_owned(), json!(shown));
         }
         if let Some(host) = &patch.bind_host {
             db.execute(
@@ -316,6 +326,16 @@ pub async fn patch_config(
         if let Some(value) = inference_timeout_ms {
             limits.inference_timeout_ms = value;
         }
+    }
+    if models_dir.is_some() {
+        // The newest choice wins over the one `--models-dir` made at the start. Ollama's models are
+        // listed before this answers; a folder of loose files still needs a refresh.
+        *app.models_dir.write().map_err(internal)? = None;
+        let sync_app = app.clone();
+        tokio::task::spawn_blocking(move || crate::ollama::sync_models_dir(&sync_app))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
     }
     response.insert("restart_required".to_owned(), json!(restart_required));
     Ok(Json(Value::Object(response)))
@@ -574,6 +594,9 @@ fn custom_model_name(installed: &crate::store::InstalledFile) -> String {
 /// `evidence: "gguf_header"` capability view, `installable: false`, and
 /// `recommended_rank: null`.
 fn custom_model_view(installed: &crate::store::InstalledFile) -> Value {
+    if installed.custom_role() == ModelRole::Language {
+        return ollama_model_view(installed);
+    }
     let claims = installed.custom_claims.clone().unwrap_or(Value::Null);
     let languages = installed.custom_languages.clone().unwrap_or_default();
     let multi_language = languages.len() > 1;
@@ -605,7 +628,39 @@ fn custom_model_view(installed: &crate::store::InstalledFile) -> Value {
         "needs_verification": installed.needs_verification,
         "file_path": installed.path.to_string_lossy(),
     });
-    registry::label_speech_row(&mut view, &installed.id);
+    registry::label_row(&mut view, ModelRole::Dictation, &installed.id);
+    view
+}
+
+/// The `/models/manage` row of a language model in Ollama's folder. One this server cannot run has
+/// an `unsupported_reason` and is in no list of callable models.
+fn ollama_model_view(installed: &crate::store::InstalledFile) -> Value {
+    let mut view = json!({
+        "id": installed.id,
+        "name": custom_model_name(installed),
+        "architecture": installed.custom_arch,
+        "languages": [],
+        "source": installed.source,
+        "custom": true,
+        "evidence": "gguf_header",
+        "effective_capabilities": language_capabilities(),
+        "context_length": installed.context_length(),
+        "unsupported_reason": installed.unsupported_reason(),
+        "downloaded": true,
+        "installed_quant": installed.quant,
+        "default_quant": installed.quant,
+        "files": [{
+            "filename": installed.filename,
+            "quant": installed.quant,
+            "size_bytes": installed.size_bytes,
+            "sha256": installed.sha256,
+        }],
+        "installable": false,
+        "recommended_rank": Value::Null,
+        "needs_verification": installed.needs_verification,
+        "file_path": installed.path.to_string_lossy(),
+    });
+    registry::label_row(&mut view, ModelRole::Language, &installed.id);
     view
 }
 
@@ -728,7 +783,21 @@ fn callable_capabilities(app: &App, id: &str, catalog_fallback: Option<Value>) -
 /// claim.
 fn openai_model_entry(app: &App, id: &str, default_id: Option<&str>) -> ApiResult<Value> {
     let catalog_model = catalog_model(app, id).ok();
-    let catalog_fallback = catalog_model.map(capability_matrix);
+    let custom = match catalog_model {
+        Some(_) => None,
+        None => installed_file(app, id)?,
+    };
+    let role = catalog_model.map_or_else(
+        || {
+            custom
+                .as_ref()
+                .map_or(ModelRole::Dictation, |file| file.custom_role())
+        },
+        |model| model.role,
+    );
+    let catalog_fallback = catalog_model
+        .map(capability_matrix)
+        .or_else(|| (role == ModelRole::Language).then(language_capabilities));
     let capabilities = callable_capabilities(app, id, catalog_fallback)?;
 
     let name = if let Some(model) = catalog_model {
@@ -787,7 +856,10 @@ fn openai_model_entry(app: &App, id: &str, default_id: Option<&str>) -> ApiResul
     if let Some(model) = catalog_model {
         add_catalog_text(&mut entry, model);
     }
-    registry::label_speech_row(&mut entry, id);
+    if let Some(length) = custom.as_ref().and_then(|file| file.context_length()) {
+        entry["context_length"] = json!(length);
+    }
+    registry::label_row(&mut entry, role, id);
     Ok(entry)
 }
 
@@ -804,7 +876,7 @@ fn callable_model_ids(app: &App) -> ApiResult<Vec<String>> {
         }
     }
     for custom in installed_custom_models(app)? {
-        if !custom.needs_verification {
+        if !custom.needs_verification && custom.unsupported_reason().is_none() {
             ids.push(custom.id);
         }
     }
@@ -844,6 +916,22 @@ pub async fn openai_model_by_id(
     }
     let default_id = selected_id(&app)?;
     Ok(Json(openai_model_entry(&app, &id, default_id.as_deref())?))
+}
+
+/// A language model serves chat completions only: the dictation routes refuse it.
+fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
+    let role = match catalog_model(app, id) {
+        Ok(model) => Some(model.role),
+        Err(_) => installed_file(app, id)?.map(|file| file.custom_role()),
+    };
+    if role == Some(ModelRole::Language) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "model_not_speech",
+            "This is a language model; it serves /v1/chat/completions, not speech-to-text",
+        ));
+    }
+    Ok(())
 }
 
 /// True when `id` is either a known catalog model, or an installed custom
@@ -973,6 +1061,7 @@ pub async fn select_model(
         .with_details(json!({"model": status.model_id, "elapsed_ms": status.elapsed_ms()})));
     }
     known_or_installed(&app, &id)?;
+    require_dictation_model(&app, &id)?;
     let installed = installed_file(&app, &id)?.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1040,7 +1129,13 @@ pub async fn remove_model(
             ));
         }
     }
-    if selected_id(&app)?.as_deref() == Some(id.as_str()) {
+    let language_loaded = app
+        .language
+        .lock()
+        .map_err(internal)?
+        .as_ref()
+        .is_some_and(|language| language.id == id);
+    if language_loaded || selected_id(&app)?.as_deref() == Some(id.as_str()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "model_in_use",
@@ -1054,9 +1149,16 @@ pub async fn remove_model(
             "Model is not installed",
         )
     })?;
+    if installed.source == SOURCE_OLLAMA {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "model_owned_by_ollama",
+            "This model belongs to Ollama; remove it there with `ollama rm`",
+        ));
+    }
     // A `user_folder` (drop-in) model is unregistered only; its file lives
     // outside the managed store by design and is never touched.
-    if installed.source == SOURCE_USER_FOLDER {
+    if installed.is_in_place() {
         let db = app.db.lock().map_err(internal)?;
         db.execute("DELETE FROM installed WHERE id=?1", params![id])
             .map_err(internal)?;
@@ -1297,6 +1399,14 @@ pub(crate) fn require_installed_verified(
     id: &str,
 ) -> ApiResult<crate::store::InstalledFile> {
     match installed_file(app, id)? {
+        Some(file) if file.unsupported_reason().is_some() => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "model_unsupported",
+            format!(
+                "This model cannot run here: {}",
+                file.unsupported_reason().unwrap_or_default()
+            ),
+        )),
         Some(file) if !file.needs_verification => Ok(file),
         Some(_) => Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1399,6 +1509,7 @@ pub(crate) async fn bind_or_swap_model(
     BackendDiagnostic,
     EffectiveCaps,
 )> {
+    require_dictation_model(app, target)?;
     let mut waited = Duration::ZERO;
     loop {
         {
@@ -1956,6 +2067,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/models", get(openai_models))
         .route("/v1/models/{id}", get(openai_model_by_id))
         .route(
+            "/v1/chat/completions",
+            post(crate::chat_api::chat_completions).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
             "/v1/audio/transcriptions",
             post(transcriptions).layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
         )
@@ -2266,6 +2381,7 @@ pub async fn run_http_full(
             network: network_override,
             limits: cli_overrides,
             cors_origins: bind_overrides.cors_origins.unwrap_or_default(),
+            models_dir: bind_overrides.models_dir,
         },
     };
     crate::update_transaction::atomic_json(&data_dir.join("last-launch.json"), &launch)
@@ -2286,6 +2402,13 @@ pub async fn run_http_full(
     // tracked further -- there is nothing to cancel explicitly because it
     // only ever reads live state and writes `network_state`, both cheap and
     // safe to do right up until process exit.
+    // In the background, so a new model's check never delays the start.
+    let ollama_app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::ollama::sync_models_dir(&ollama_app) {
+            eprintln!("warning: could not read Ollama's models: {error}");
+        }
+    });
     if !app.network_custom && !matches!(app.network_mode, crate::network::NetworkMode::Local) {
         let recheck_app = app.clone();
         tokio::spawn(async move {
@@ -2499,6 +2622,7 @@ mod router_tests {
             path.clone(),
             crate::app::RuntimeLimits::default(),
             crate::app::BindOverrides {
+                models_dir: None,
                 host: None,
                 port: None,
                 cors_origins: Some(vec!["http://localhost:3000".to_owned()]),
@@ -2565,6 +2689,7 @@ mod router_tests {
             path.clone(),
             crate::app::RuntimeLimits::default(),
             crate::app::BindOverrides {
+                models_dir: None,
                 host: None,
                 port: None,
                 cors_origins: Some(vec!["*".to_owned()]),
@@ -4365,6 +4490,7 @@ mod router_tests {
             path.clone(),
             crate::app::RuntimeLimits::default(),
             crate::app::BindOverrides {
+                models_dir: None,
                 host: Some("0.0.0.0".to_owned()),
                 port: None,
                 cors_origins: None,
@@ -4502,6 +4628,7 @@ mod router_tests {
             path.clone(),
             crate::app::RuntimeLimits::default(),
             crate::app::BindOverrides {
+                models_dir: None,
                 host: Some("0.0.0.0".to_owned()),
                 port: None,
                 cors_origins: None,
@@ -4663,6 +4790,7 @@ mod router_tests {
             path.clone(),
             crate::app::RuntimeLimits::default(),
             crate::app::BindOverrides {
+                models_dir: None,
                 host: Some("0.0.0.0".to_owned()),
                 port: Some(54400),
                 cors_origins: None,
@@ -5105,6 +5233,7 @@ mod port_fallback_tests {
                 dir,
                 Default::default(),
                 crate::app::BindOverrides {
+                    models_dir: None,
                     host: Some("127.0.0.1".to_owned()),
                     port: None,
                     cors_origins: None,
@@ -5143,6 +5272,7 @@ mod port_fallback_tests {
         let (busy_port, _occupying_listener) = occupy_a_port().await;
         let data_dir = temp_dir();
         let overrides = crate::app::BindOverrides {
+            models_dir: None,
             host: Some("127.0.0.1".to_owned()),
             port: Some(busy_port),
             cors_origins: None,
@@ -5166,6 +5296,7 @@ mod port_fallback_tests {
         let (busy_port, _occupying_listener) = occupy_a_port().await;
         let data_dir = temp_dir();
         let overrides = crate::app::BindOverrides {
+            models_dir: None,
             host: Some("127.0.0.1".to_owned()),
             // Not an explicit `--port` -- only the scope should be what
             // stops the fallback here.

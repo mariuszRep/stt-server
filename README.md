@@ -26,6 +26,10 @@ Other routes require a bearer token. The server implements
 OpenAI Realtime-style transcription stream with committed/tentative text, documented in
 `docs/client-contract.md` section 5a) for mono/stereo WAV from 8–192 kHz (16/24-bit PCM or 32-bit float),
 both sharing one pipeline (parse → decode → plan → queue → run → format) and a 40 MiB body limit.
+`POST /v1/chat/completions` (section 5e) runs an installed language model in the OpenAI shape, as
+llama.cpp's `llama-server` does: the model's own chat template, streaming, `tools`, `response_format`
+JSON schemas, token usage; options it cannot honour are refused, never ignored. The model loads on the first request
+that names it.
 `POST /v1/audio/vad` (a local extension, section 5b of `docs/client-contract.md`) finds the speech
 segments of a finished recording with Silero VAD v5 running in-process (pure Rust, no ONNX runtime,
 no loaded model needed): fields `file`, `threshold`, `min_speech_ms`, `min_silence_ms`,
@@ -118,6 +122,11 @@ for `*.gguf` files (ignoring `.part`). For each file:
 5. A previously registered file that disappeared is unregistered (deselecting/unloading it first
    if it was active). One whose size or mtime changed is re-hashed and re-probed by this same
    refresh (registering it under a possibly new identity if its content changed architecture/hash).
+
+The folder can also be Ollama's: start the server with `--models-dir ollama`, or send
+`{"user_models_dir": "ollama"}`. The language models Ollama has already downloaded are then listed
+(`src/ollama.rs`, `source: "ollama"`) and used where they are; Ollama's folder is only ever read.
+`default` goes back to this server's own folder.
 
 The operation's `result` (visible on `GET /models/manage/operations/{id}`) lists `registered`,
 `duplicates`, `unsupported`, `removed`, and `changed`.

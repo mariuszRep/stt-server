@@ -1,14 +1,16 @@
 # AGENTS.md — STT Server
 
-This repository owns `stt-server`: a single Windows executable that manages GGUF speech
-models and serves batch transcription through an OpenAI-compatible API.
+This repository owns `stt-server`: a single Windows executable that manages local GGUF models
+of every type (speech-to-text, language, vision, combined, read-aloud, embeddings) and serves
+them through an OpenAI-compatible API. It is the local provider of the Local model platform
+workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visions/stt-server/`.
 
 ## Read Order
 
 1. The vision in `.project/visions/` (read it with the workspace-graph MCP `graph_read context`); it is the product intent
 2. The working rules at the end of this file
 3. This file
-4. The relevant goal: `.projectflows/goals/<status>/<slug>/GOAL.md` in this repository. The
+4. The relevant goal: `.project/goals/<slug>/GOAL.md` in this repository (read it with `graph_read context`; older goals live under `.projectflows/goals/`). The
    old cross-repo workspace goals (`build-stt-server-next`, `migrate-voice-typer-to-stt-server-next`,
    `promote-stt-server-next-to-stt-server`: historical slugs, all completed) were folded into the
    visions; the files remain in the `mariuszRep/voice-typer` git history (removed in `d669d09`)
@@ -33,7 +35,7 @@ models and serves batch transcription through an OpenAI-compatible API.
 
 | Owns | Must not own |
 |---|---|
-| Model catalog, download, import, drop-in refresh, verification, selection, loading, removal; batch transcription and translation; offline speech detection and speaker embeddings on finished audio (Silero and CAM++, pure Rust); capability matrix; queue; CLI and process modes; install scope and data folder; auth with admin and user tokens; network modes (local, LAN, Tailscale); CORS; self-update; system information; SQLite state | Microphone capture, live VAD and chunking (client-side; offline speech detection on finished audio is a server capability, owner direction 2026-10-17), the dictation session, prompt or vocabulary construction, transcript editing (all client-side); provider processes or descriptors; hardware-based model ranking |
+| Model catalog for every model type, download, import, drop-in refresh, verification, selection, loading (one model ready per role), removal; the inference engine (transcribe-cpp today, llama.cpp as the target for every model type); OpenAI-style serving of every model type: transcription and translation, live transcription, chat completions (text, image and audio input), read-aloud (`/v1/audio/speech`), embeddings; offline speech detection and speaker embeddings on finished audio (Silero and CAM++, pure Rust); capability matrix; queue; CLI and process modes; install scope and data folder; auth with admin and user tokens; network modes (local, LAN, Tailscale); CORS; self-update; system information; SQLite state | Microphone capture, live VAD and chunking (client-side; offline speech detection on finished audio is a server capability, owner direction 2026-10-17), the dictation session, prompt or vocabulary construction, transcript editing (all client-side); combining local and cloud providers (stt-sdk); provider processes or descriptors; any second compute runtime (ONNX Runtime, PyTorch, Python); hardware-based model ranking |
 
 ## Layout
 
@@ -44,6 +46,10 @@ models and serves batch transcription through an OpenAI-compatible API.
 - `src/subtitles.rs` — SRT and WebVTT rendering for `response_format=srt|vtt` (pure; cues come from `format.rs`)
 - `src/download.rs`, `src/import.rs`, `src/verify.rs`, `src/dropin.rs`, `src/gguf_probe.rs`
 - `src/queue.rs`, `src/engine.rs` — inference queue and model load/swap
+- `src/chat.rs` (chat completions request checks and response shapes), `src/chat_api.rs` (the route,
+  the language-model slot, streaming), `src/llama_chat.rs` (the generation loop over llama.cpp's own
+  chat code, wrapped in `vendor/llama-cpp-sys-2/wrapper_chat.*`), `src/llama_engine.rs` (load)
+- `src/ollama.rs` — lists the language models in Ollama's folder and uses them in place (read only)
 - `src/realtime.rs` — live streaming transcription over WebSocket (`GET /v1/realtime`)
 - `src/vad.rs` — offline speech detection (`POST /v1/audio/vad`): pure-Rust Silero v5 forward pass,
   weights in `assets/silero_v5_16k.f32` (exported by `scripts/export_silero_weights.py`; golden
@@ -60,7 +66,8 @@ models and serves batch transcription through an OpenAI-compatible API.
 - `src/auth.rs` access levels; `src/network.rs` network modes; `src/selfupdate.rs` updates;
   `src/model_cli.rs` CLI model commands over the API
 - `tests/` — tests that run the real compiled binary
-- `catalog/` — Handy catalog copy (byte-identical, with `SOURCE.md`)
+- `catalog/` — Handy catalog copy (byte-identical, with `SOURCE.md`) and `language-models.json`
+  (this project's own entries for language models)
 - `scripts/build-local.ps1` (static release build), `scripts/bench_corpus.py` (corpus bench),
   `scripts/catalog_sweep.py` (unattended every-model check, one model on disk at a time)
 
@@ -73,6 +80,8 @@ $env:PATH="C:\Program Files\CMake\bin;$env:PATH"
 $env:VULKAN_SDK='C:\VulkanSDK\1.4.357.0'; $env:LIB="$env:VULKAN_SDK\Lib;$env:LIB"
 $env:TRANSCRIBE_CMAKE_ARGS='-DGGML_NATIVE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
 $env:RUSTFLAGS='-C target-feature=+crt-static'
+$env:LIBCLANG_PATH='C:\Program Files\LLVM\bin'    # LLVM (libclang.dll) is a build requirement (bindgen)
+$env:PATH="C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"   # Ninja builds llama.cpp
 $env:CARGO_TARGET_DIR='D:\Users\mariu\Projects\stt-server\s'
 ```
 
@@ -91,12 +100,18 @@ scripts\build-local.ps1 -Offline   # prints binary size and SHA-256
   before tagging a release.
 - Real-model checks use a temporary `--data-dir` and a spare port (54400+), never the user's
   real data folders. Stop every server you start (`stt-server stop --data-dir <dir>`).
+- Language-model tests (`tests/chat_completions.rs`, `tests/llama_engine.rs`) run when
+  `STT_TEST_LLM_GGUF` names a chat GGUF whose template takes tools (read only; Qwen3 4B Instruct
+  works); without it they skip. Never run them while the Stanzo app is running (one graphics chip).
 - Never install the Windows Service or change system settings yourself; give the user the
   commands to run in an admin terminal.
 - On Windows, tests must drop the app and router before deleting temp dirs (file locks).
 - Run long commands with explicit timeouts and log output to a file; read the tail.
 - Audit native imports after dependency changes with `dumpbin /DEPENDENTS` (Visual Studio
-  Build Tools): only Windows system DLLs and `vulkan-1.dll` are allowed.
+  Build Tools): only Windows system DLLs, `vulkan-1.dll`, the llama.cpp DLLs and the
+  Visual C++ runtime (`MSVCP140.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) are allowed.
+  The llama.cpp DLLs and the three runtime DLLs ship in the program's folder beside the exe.
+  The llama.cpp DLLs must use the shared runtime: a static runtime crashes model loading.
 
 ## Build, test, release
 

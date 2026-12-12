@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
-use transcribe_cpp::{backend_available, Backend, CancelToken, Model, ModelOptions};
+use transcribe_cpp::{backend_available, Backend, CancelToken, Model, ModelOptions, RunOptions};
 
 use crate::capabilities::{EffectiveCaps, LoadedCaps};
 
@@ -198,6 +198,82 @@ pub fn load_engine(path: &Path, preference: &str) -> Result<(Model, BackendDiagn
             },
         },
     ))
+}
+
+/// What an [`Engine`] is asked to run.
+pub enum EngineInput<'a> {
+    /// 16 kHz mono PCM, for a speech-to-text engine.
+    Audio(&'a [f32]),
+    /// A text prompt and the most tokens to generate, for a language-model engine.
+    Prompt { text: &'a str, max_tokens: usize },
+}
+
+/// What a loaded engine holds in memory. A field is `None` when the engine cannot tell.
+#[derive(Clone, Debug, Serialize)]
+pub struct MemoryReport {
+    pub backend: String,
+    /// Size of the model's weights in bytes.
+    pub model_bytes: Option<u64>,
+    /// Free memory on the compute device in bytes, a snapshot at the time of the call.
+    pub device_free_bytes: Option<u64>,
+}
+
+/// One inference engine holding at most one model: the seam between the server and the library
+/// that runs models (transcribe-cpp today, llama.cpp as the target for every model type).
+pub trait Engine {
+    /// Loads the model at `path`, replacing any loaded one. `preference` is `"cpu"` to stay off
+    /// the GPU; anything else tries Vulkan first and falls back to the CPU, saying why.
+    fn load(&mut self, path: &Path, preference: &str) -> Result<BackendDiagnostic, String>;
+    /// Frees the loaded model; does nothing when none is loaded.
+    fn unload(&mut self);
+    /// Runs the loaded model on `input` and returns the text it produced.
+    fn run(&mut self, input: EngineInput<'_>) -> Result<String, String>;
+    /// `None` while no model is loaded.
+    fn memory(&self) -> Option<MemoryReport>;
+}
+
+/// The transcribe-cpp engine, behind [`Engine`], loading through [`load_engine`].
+#[derive(Default)]
+pub struct TranscribeEngine {
+    loaded: Option<(Model, BackendDiagnostic)>,
+}
+
+impl Engine for TranscribeEngine {
+    fn load(&mut self, path: &Path, preference: &str) -> Result<BackendDiagnostic, String> {
+        self.unload();
+        let (model, diagnostic) = load_engine(path, preference)?;
+        self.loaded = Some((model, diagnostic.clone()));
+        Ok(diagnostic)
+    }
+
+    fn unload(&mut self) {
+        self.loaded = None;
+    }
+
+    fn run(&mut self, input: EngineInput<'_>) -> Result<String, String> {
+        let EngineInput::Audio(pcm) = input else {
+            return Err("transcribe-cpp runs audio only".to_owned());
+        };
+        let (model, _) = self.loaded.as_ref().ok_or("no model is loaded")?;
+        let mut session = model.session().map_err(|error| error.to_string())?;
+        let transcript = session
+            .run(pcm, &RunOptions::default())
+            .map_err(|error| error.to_string())?;
+        Ok(transcript.text)
+    }
+
+    fn memory(&self) -> Option<MemoryReport> {
+        let (model, diagnostic) = self.loaded.as_ref()?;
+        Some(MemoryReport {
+            backend: diagnostic.observed_backend.clone(),
+            model_bytes: None,
+            device_free_bytes: model
+                .device()
+                .ok()
+                .map(|device| device.memory_free)
+                .filter(|free| *free > 0),
+        })
+    }
 }
 
 #[cfg(test)]

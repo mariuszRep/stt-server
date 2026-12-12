@@ -23,6 +23,35 @@ pub struct ModelClaims {
     pub timestamps: String,
 }
 
+/// The job a model does for a client; a server keeps one model ready per role.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRole {
+    /// Speech-to-text, the role of every model in the Handy catalog.
+    #[default]
+    Dictation,
+    /// Chat completions.
+    Language,
+}
+
+impl ModelRole {
+    /// The `roles` entry of a model row.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dictation => "dictation",
+            Self::Language => "language",
+        }
+    }
+
+    /// The `type` of a model row.
+    pub fn model_type(self) -> &'static str {
+        match self {
+            Self::Dictation => "speech",
+            Self::Language => "language",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogModel {
     pub id: String,
@@ -31,6 +60,9 @@ pub struct CatalogModel {
     pub name: String,
     pub architecture: String,
     pub family: String,
+    /// The Handy catalog has no such key: every model there is a dictation model.
+    #[serde(default, skip_serializing_if = "is_dictation")]
+    pub role: ModelRole,
     /// Size class as the catalog writes it (`0.6B`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<String>,
@@ -90,6 +122,17 @@ impl CatalogInfo {
             body[key] = value.clone();
         }
     }
+}
+
+fn is_dictation(role: &ModelRole) -> bool {
+    *role == ModelRole::Dictation
+}
+
+/// This server's own language models (`catalog/language-models.json`), which come after Handy's
+/// speech catalog in the one list.
+pub fn language_models() -> Result<Vec<CatalogModel>, serde_json::Error> {
+    let language: Catalog = serde_json::from_str(include_str!("../catalog/language-models.json"))?;
+    Ok(language.models)
 }
 
 pub fn catalog_model<'a>(app: &'a App, id: &str) -> ApiResult<&'a CatalogModel> {
@@ -154,6 +197,9 @@ pub fn catalog_match_by_hash<'a>(
 /// live answer. See `docs/client-contract.md` for the documented difference
 /// between the two endpoints.
 pub fn capability_matrix(model: &CatalogModel) -> Value {
+    if model.role == ModelRole::Language {
+        return language_capabilities();
+    }
     let multi_language = model.languages.len() > 1;
     let has_timestamps = model.capabilities.timestamps != "none";
     // Prompt/temperature are only wired in *our own code* through the
@@ -235,6 +281,23 @@ pub fn capability_matrix(model: &CatalogModel) -> Value {
     matrix
 }
 
+/// What chat completions honour on every language model. Tool calls depend on the model's chat
+/// template, so they are known only once llama.cpp has read it.
+pub fn language_capabilities() -> Value {
+    let supported = json!({"status": "supported"});
+    json!({
+        "streaming": supported,
+        "temperature": supported,
+        "top_p": supported,
+        "max_tokens": supported,
+        "stop": supported,
+        "seed": supported,
+        "json_schema": supported,
+        "tools": {"status": "unknown", "reason": "depends on the model's chat template"},
+        "image_input": {"status": "unsupported", "reason": "not_implemented"},
+    })
+}
+
 pub fn model_view(model: &CatalogModel, installed_quant: Option<&str>) -> Value {
     let files: Vec<Value> = model
         .files
@@ -270,8 +333,18 @@ pub fn model_view(model: &CatalogModel, installed_quant: Option<&str>) -> Value 
         "installed_quant": installed_quant,
         "installable": true,
     });
+    if let (ModelRole::Language, Some(row)) = (model.role, view.as_object_mut()) {
+        for speech_only in [
+            "model_capabilities",
+            "speed_score",
+            "accuracy_score",
+            "benchmark_source",
+        ] {
+            row.remove(speech_only);
+        }
+    }
     add_catalog_text(&mut view, model);
-    registry::label_speech_row(&mut view, &model.slug);
+    registry::label_row(&mut view, model.role, &model.slug);
     view
 }
 

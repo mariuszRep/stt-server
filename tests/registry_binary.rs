@@ -13,7 +13,7 @@ const ROWS_BEFORE_REGISTRY_FIELDS_SHA256: &str =
     "c8a5373c63f826d8372361204eae598f7c581ecb2bc4de5a00ea983e9860fdcf";
 
 /// What the registry added to a catalog row.
-const ADDED_TO_ROWS: [&str; 11] = [
+const ADDED_TO_ROWS: [&str; 13] = [
     "kind",
     "provider",
     "ref",
@@ -25,6 +25,8 @@ const ADDED_TO_ROWS: [&str; 11] = [
     "base_model",
     "language_count",
     "recommended",
+    "type",
+    "roles",
 ];
 
 async fn get(server: &common::Server, path: &str, token: Option<&str>) -> (u16, Value) {
@@ -77,12 +79,22 @@ fn the_binary_serves_the_registry_vocabulary_and_keeps_every_old_field() {
     );
 
     // Every catalog row is labelled, and with the labels removed it is what 0.3.6 served.
-    let rows = manage["data"].as_array().unwrap();
+    let all_rows = manage["data"].as_array().unwrap();
+    let (language_rows, rows): (Vec<Value>, Vec<Value>) = all_rows
+        .iter()
+        .cloned()
+        .partition(|row| row["type"] == "language");
     assert_eq!(rows.len(), 69);
+    assert_eq!(language_rows.len(), 1);
+    assert_eq!(language_rows[0]["id"], "qwen3-0.6b");
+    assert_eq!(language_rows[0]["roles"], json!(["language"]));
+    assert_eq!(language_rows[0]["kind"], "llm");
     let mut old_rows = rows.clone();
     for row in &mut old_rows {
         let id = row["id"].as_str().unwrap().to_owned();
         assert_eq!(row["kind"], "speech");
+        assert_eq!(row["type"], "speech");
+        assert_eq!(row["roles"], json!(["dictation"]));
         assert_eq!(row["provider"], "stt-server");
         assert_eq!(row["ref"], format!("speech/stt-server/{id}"));
         assert_eq!(row["locality"], "local");
@@ -120,13 +132,13 @@ fn the_binary_serves_the_registry_vocabulary_and_keeps_every_old_field() {
     assert_eq!(parakeet["language_count"], 1);
     assert_eq!(parakeet["recommended"], true);
 
-    // The registry lists the 69 speech models and the two compiled-in ones, entry for state.
+    // The registry lists the 69 speech models, the language model and the two compiled-in ones, entry for state.
     assert_eq!(registry["object"], "list");
     assert_eq!(registry["schema_version"], 1);
     let entries = registry["data"].as_array().unwrap();
     let states = registry["states"].as_array().unwrap();
-    assert_eq!(entries.len(), 71);
-    assert_eq!(states.len(), 71);
+    assert_eq!(entries.len(), 72);
+    assert_eq!(states.len(), 72);
     for (entry, state) in entries.iter().zip(states) {
         let (kind, provider, id) = (&entry["kind"], &entry["provider"], &entry["id"]);
         assert_eq!(

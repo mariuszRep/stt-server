@@ -47,6 +47,11 @@ FLAGS:
     --network <mode>              local | lan | tailscale (default: local, or
                                    the stored network_mode setting)
     --data-dir <path>              data directory
+    --models-dir <folder>          where to find models already on this computer:
+                                   ollama | default | an absolute path.
+                                   Overrides the stored user_models_dir setting
+                                   for this process. Ollama's folder is only
+                                   read; downloads stay in the data directory
     --queue-max-waiting <n>
     --queue-wait-timeout-ms <n>
     --inference-timeout-ms <n>
@@ -84,6 +89,9 @@ pub struct RunFlags {
     /// given at all (see `App::cors_origins` for how this combines with the
     /// stored setting and the default).
     pub cors_origins: Vec<String>,
+    /// `--models-dir`: `ollama`, `default` or an absolute path.
+    #[serde(default)]
+    pub models_dir: Option<String>,
 }
 
 impl RunFlags {
@@ -95,6 +103,7 @@ impl RunFlags {
             ("--port", self.port.map(|v| v.to_string())),
             ("--host", self.host.clone()),
             ("--network", self.network.map(|v| v.as_str().to_owned())),
+            ("--models-dir", self.models_dir.clone()),
             (
                 "--queue-max-waiting",
                 self.limits.queue_max_waiting.map(|v| v.to_string()),
@@ -297,6 +306,17 @@ pub fn parse_run_flags(args: &[String]) -> Result<RunFlags, CliError> {
             }
             "--data-dir" => {
                 flags.data_dir = Some(PathBuf::from(next_value(&mut iter, flag)?));
+            }
+            "--models-dir" => {
+                let raw = next_value(&mut iter, flag)?;
+                if !matches!(raw.as_str(), "ollama" | "default")
+                    && !std::path::Path::new(&raw).is_absolute()
+                {
+                    return Err(CliError::usage(format!(
+                        "--models-dir requires 'ollama', 'default' or an absolute path, got '{raw}'"
+                    )));
+                }
+                flags.models_dir = Some(raw);
             }
             "--queue-max-waiting" => {
                 let raw = next_value(&mut iter, flag)?;
@@ -843,6 +863,17 @@ mod tests {
     // `RunFlags::arguments`, and it must carry every explicitly-given
     // `--cors-origin` (repeatable) through to that child -- a dropped origin
     // would silently disable a browser client's access after a restart.
+    #[test]
+    fn models_dir_is_parsed_checked_and_passed_on() {
+        let flags = parse_run_flags(&args(&["--models-dir", "ollama"])).unwrap();
+        assert_eq!(flags.models_dir.as_deref(), Some("ollama"));
+        assert_eq!(
+            flags.arguments(Path::new("C:\\data")),
+            args(&["--data-dir", "C:\\data", "--models-dir", "ollama"])
+        );
+        assert!(parse_run_flags(&args(&["--models-dir", "models"])).is_err());
+    }
+
     #[test]
     fn arguments_carries_repeated_cors_origins() {
         let flags = RunFlags {

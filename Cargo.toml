@@ -25,12 +25,16 @@ futures-util = "0.3"
 uuid = { version = "=1.26.1", features = ["v4"] }
 fs4 = "=1.1.0"
 tower-http = { version = "=0.7.1", features = ["cors"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["common", "dynamic-link", "vulkan", "mtmd"] }
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false }
 
 # Local copies of transcribe-cpp 0.2.3 with one change: word boosting in the
-# Parakeet decoder (vendor/README.md).
+# Parakeet decoder, and of llama-cpp-sys-2 0.1.161 with a Windows build-path fix
+# (vendor/README.md).
 [patch.crates-io]
 transcribe-cpp = { path = "vendor/transcribe-cpp" }
 transcribe-cpp-sys = { path = "vendor/transcribe-cpp-sys" }
+llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "=0.8.1"

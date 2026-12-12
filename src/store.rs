@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::app::{App, RuntimeLimits};
-use crate::catalog::{CatalogFile, CatalogModel};
+use crate::catalog::{CatalogFile, CatalogModel, ModelRole};
 use crate::errors::{internal, ApiResult};
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 4;
@@ -18,6 +18,8 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 pub const SOURCE_CATALOG_DOWNLOAD: &str = "catalog_download";
 pub const SOURCE_IMPORT: &str = "import";
 pub const SOURCE_USER_FOLDER: &str = "user_folder";
+/// A language model in Ollama's own folder, used in place (see `crate::ollama`).
+pub const SOURCE_OLLAMA: &str = "ollama";
 
 /// Settings key for the user-writable drop-in models folder (v4).
 pub const SETTING_USER_MODELS_DIR: &str = "user_models_dir";
@@ -47,7 +49,7 @@ pub struct InstalledFile {
     pub quant: Option<String>,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
-    /// `catalog_download`, `import`, or `user_folder` (v4).
+    /// `catalog_download`, `import`, `user_folder` (v4) or `ollama`.
     pub source: String,
     pub custom_name: Option<String>,
     pub custom_arch: Option<String>,
@@ -60,6 +62,30 @@ pub struct InstalledFile {
 impl InstalledFile {
     pub fn is_custom(&self) -> bool {
         self.custom_arch.is_some()
+    }
+
+    /// The file belongs to the user or to Ollama: it is never moved or deleted.
+    pub fn is_in_place(&self) -> bool {
+        self.source == SOURCE_USER_FOLDER || self.source == SOURCE_OLLAMA
+    }
+
+    /// The job of a model that has no catalog entry to say it: a drop-in is a speech model.
+    pub fn custom_role(&self) -> ModelRole {
+        if self.source == SOURCE_OLLAMA {
+            ModelRole::Language
+        } else {
+            ModelRole::Dictation
+        }
+    }
+
+    /// The longest context a request to this language model gets, in tokens.
+    pub fn context_length(&self) -> Option<u64> {
+        self.custom_claims.as_ref()?["context_length"].as_u64()
+    }
+
+    /// Why this server cannot run the model, for one that is listed but never offered.
+    pub fn unsupported_reason(&self) -> Option<&str> {
+        self.custom_claims.as_ref()?["unsupported"].as_str()
     }
 }
 
@@ -124,6 +150,39 @@ pub fn user_models_dir_setting(app: &App) -> ApiResult<Option<String>> {
     )
     .optional()
     .map_err(internal)
+}
+
+/// The models folder in effect: `--models-dir` for this process, else the stored setting, else the
+/// default inside the data folder.
+pub fn models_dir(app: &App) -> ApiResult<Option<PathBuf>> {
+    if let Some(dir) = app.models_dir.read().map_err(internal)?.clone() {
+        return Ok(Some(dir));
+    }
+    Ok(user_models_dir_setting(app)?
+        .map(PathBuf::from)
+        .or_else(crate::app::default_user_models_dir))
+}
+
+/// What a models-folder choice means: `ollama` is Ollama's own folder, `default` this server's
+/// (`None`: nothing is stored), anything else an absolute path to a folder that exists.
+pub fn resolve_models_dir(choice: &str) -> Result<Option<PathBuf>, String> {
+    match choice {
+        "default" => Ok(None),
+        "ollama" => crate::ollama::find()
+            .map(Some)
+            .ok_or_else(|| "no Ollama models were found on this computer".to_owned()),
+        path => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() && path.is_dir() {
+                Ok(Some(path))
+            } else {
+                Err(
+                    "the models folder must be \"ollama\", \"default\" or an absolute, existing directory"
+                        .to_owned(),
+                )
+            }
+        }
+    }
 }
 
 /// Store a JSON `result` blob on a finished operation (v4). Best-effort:

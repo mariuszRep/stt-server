@@ -1,0 +1,40 @@
+{
+  "catalog_version": 1,
+  "generated_at": "2026-12-11",
+  "models": [
+    {
+      "id": "Qwen/Qwen3-0.6B-GGUF",
+      "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+      "slug": "qwen3-0.6b",
+      "name": "Qwen3 0.6B",
+      "architecture": "qwen3",
+      "family": "qwen3",
+      "role": "language",
+      "parameters": "0.6B",
+      "description": "Small chat model with tool calls and optional thinking",
+      "base_model": "Qwen/Qwen3-0.6B",
+      "license": "apache-2.0",
+      "language_count": 119,
+      "languages": [],
+      "capabilities": {
+        "streaming": false,
+        "translate": false,
+        "lang_detect": false,
+        "timestamps": "none"
+      },
+      "speed_score": null,
+      "accuracy_score": null,
+      "files": [
+        {
+          "filename": "Qwen3-0.6B-Q8_0.gguf",
+          "quant": "Q8_0",
+          "size_bytes": 639446688,
+          "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+        }
+      ],
+      "default_quant": "Q8_0",
+      "recommended": false,
+      "recommended_rank": null
+    }
+  ]
+}

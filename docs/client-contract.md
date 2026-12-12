@@ -152,6 +152,13 @@ setting (`PATCH /v1/local/config`). A client that wants to tell the user
 where to drop files should read `GET /v1/local/config`'s
 `user_models_dir` rather than hardcoding either path.
 
+The folder can be changed at any time, with `--models-dir <folder>` when the server is started (for
+that process) or `PATCH /v1/local/config` with `{"user_models_dir": "<folder>"}` (stored, applied at
+once, and it replaces a `--models-dir` choice). `<folder>` is `"default"`, `"ollama"` (Ollama's own
+folder: `OLLAMA_MODELS` or `%USERPROFILE%\.ollama\models`, whichever has models) or an absolute
+path. Models the server downloads always go to its data directory, and stay usable whatever this
+folder is.
+
 ## 3. Auth, CORS, LAN mode
 
 - **Auth header:** `Authorization: Bearer <token>`. Every route except
@@ -176,7 +183,7 @@ where to drop files should read `GET /v1/local/config`'s
   | Level | Routes |
   |---|---|
   | Unauthenticated | `GET /health` |
-  | User (admin token also works) | `GET /readiness`, `GET /v1/models`, `GET /models/manage`, `GET /v1/registry` (section 4.5), `GET /models/manage/default`, `GET /v1/local/system`, `GET /models/manage/recommendations`, `GET /models/manage/operations/{id}`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/vad` (section 5b), `POST /v1/audio/embeddings` (section 5c), `GET /v1/realtime` (WebSocket, section 5a) |
+  | User (admin token also works) | `GET /readiness`, `GET /v1/models`, `GET /models/manage`, `GET /v1/registry` (section 4.5), `GET /models/manage/default`, `GET /v1/local/system`, `GET /models/manage/recommendations`, `GET /models/manage/operations/{id}`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/vad` (section 5b), `POST /v1/audio/embeddings` (section 5c), `POST /v1/chat/completions` (section 5e), `GET /v1/realtime` (WebSocket, section 5a) |
   | Admin only | `GET`/`PATCH /v1/local/config`, `POST /models/manage/{id}/download`, `POST /models/manage/{id}/verify`, `POST /models/manage/{id}/default` (set default and load), `DELETE /models/manage/default` (unload and forget the default), `POST /models/manage/unload` (unload, keep the default; section 4), `DELETE /models/manage/{id}` (remove), `POST /models/manage/refresh` (drop-in refresh), `POST /models/manage/import`, `POST /models/manage/import-user` (copy another install's models in; see section 1.4), `POST /models/manage/operations/{id}/cancel`, `POST /v1/local/shutdown` |
 
   The CLI (`stt-server models ...`, `status`, `stop`, `update`, ...)
@@ -318,6 +325,15 @@ or descriptors.
   `base_model`, `language_count` (a drop-in has none of these four) and, for
   a catalog model, `recommended` (a model can have a `recommended_rank`
   without being recommended).
+- **Ollama's models:** when the models folder is Ollama's (section 2), the language models Ollama
+  has already downloaded are listed with `source: "ollama"` and their Ollama name as `id`
+  (`qwen3:4b-instruct`), and are used in Ollama's own folder, which this server only reads. The list
+  is brought up to date at startup (in the background), when the folder is changed and on
+  `POST /models/manage/refresh`; Ollama need not be running. `context_length` is the longest context a request gets here, in tokens. A file this
+  server cannot run stays in this list with `unsupported_reason`, is never in `GET /v1/models`, and
+  a request naming it gets `409 model_unsupported`. `DELETE` is refused with
+  `409 model_owned_by_ollama`. The chat template is the one inside the model file; Ollama's own
+  template, system prompt and parameters for the model are not applied.
 - **OpenAI-shaped list:** `GET /v1/models` -- `{"object": "list", "data":
   [{"id", "object": "model", "owned_by": "local", "name": string, "default":
   bool, "capabilities": ControlCapability-map, "languages": [string, ...],
@@ -396,7 +412,7 @@ or descriptors.
   means "unregistered now," not "will never come back." A client that wants
   removal to stick must tell the operator to move or delete the file itself;
   the server has no separate dismiss action.
-- **Refresh (drop-in scan):** `POST /models/manage/refresh` -> `202
+- **Refresh (drop-in scan, and Ollama's models):** `POST /models/manage/refresh` -> `202
   {"operation_id", "state": "queued"}`, polled the same way as
   install/verify.
 
@@ -681,12 +697,14 @@ knows no other provider's models. All of it is additive; no existing field chang
 
   | Field | Value |
   |---|---|
-  | `kind` | `"speech"` |
+  | `kind` | `"speech"` (`"llm"` for a language model) |
   | `provider` | `"stt-server"` |
   | `ref` | `"speech/stt-server/<id>"` (`kind/provider/id`; `<id>` is the row's `id`, a catalog slug or `custom-<slug>-<sha8>`) |
   | `locality` | `"local"` |
-  | `tasks` | `["speech-to-text"]` |
+  | `tasks` | `["speech-to-text"]` (`["text-to-text"]` for a language model) |
   | `privacy` | `{"sends": []}` (nothing leaves this computer) |
+  | `type` | `"speech"` (`"language"` for a language model) |
+  | `roles` | `["dictation"]` (`["language"]` for a language model); one model is ready per role |
 
 - **Catalog text** the server used to drop, on a catalog model's row and entry: `description`,
   `parameters` (size class, `"0.6B"`), `base_model` (the upstream model) and `language_count`.
@@ -1169,6 +1187,87 @@ two by time.
   voice to cluster, similar voices may need a higher `threshold`): tune `threshold` and
   `max_speakers` rather than expect a perfect split.
 
+## 5e. Chat completions (language models)
+
+`POST /v1/chat/completions` runs an installed **language model** (role `language`, section 4.5)
+in the OpenAI shape, modelled on llama.cpp's `llama-server`. User token. The body is JSON.
+
+```json
+{ "model": "qwen3-0.6b",
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "temperature": 0.7, "max_tokens": 256 }
+```
+
+- **Model.** `model` is required and names an installed, verified language model; a speech model
+  gets `400 model_not_language`, an id that is no model at all `404 model_not_found`, a catalog model that is not installed `404 model_not_installed`, one that needs verification `409 needs_verification` (section 4.3). The catalog
+  ships one, `qwen3-0.6b` (Qwen3 0.6B, Q8_0, about 640 MB), installed like any other model
+  (`POST /models/manage/{id}/install`). The model loads on the **first request** that names it
+  and **stays loaded** until a request names a *different* language model, which replaces it (one
+  language model at a time; the speech model slot is separate). Dictation routes refuse a
+  language model (`400 model_not_speech`); `DELETE` of the loaded language model is
+  `409 model_in_use`. `GET /v1/models` lists language models next to speech models, each with
+  `type: "language"` and `roles: ["language"]` (section 4.5); dictation models carry
+  `type: "speech"`, `roles: ["dictation"]`.
+- **Template.** The model's own chat template (Jinja, from its GGUF) is applied by llama.cpp's
+  own chat code (the code `llama-server` uses). There is no fallback template: a model without
+  one is refused.
+- **Honoured fields:** `model`, `messages` (roles `system`, `developer`, `user`, `assistant`,
+  `tool`; text content or text parts; assistant `tool_calls`; `tool` results with
+  `tool_call_id`), `stream`, `stream_options` (`{"include_usage": true}` only; usage is always
+  sent when streaming), `temperature` (0 to 2), `top_p` (0 to 1), `max_tokens` /
+  `max_completion_tokens` (one of them), `stop` (a string or up to 4), `seed`,
+  `presence_penalty`, `frequency_penalty` (-2 to 2), `tools`, `tool_choice` (`auto`, `none`,
+  `required`, or a named function, which keeps only that tool and requires a call),
+  `parallel_tool_calls` (default `false`, as in `llama-server`), `response_format`
+  (`text`, `json_object`, `json_schema`), `user`, and `chat_template_kwargs` (a `llama-server`
+  extension, e.g. `{"enable_thinking": false}`).
+- **Sampling defaults** are `llama-server`'s: temperature 0.8, top_p 0.95, top_k 40, min_p 0.05,
+  a random seed. `temperature: 0` is greedy.
+- **Unsupported options are refused, never ignored.** Any other field (`n` above 1, `logprobs`,
+  `top_logprobs`, `logit_bias`, `audio`, `functions`, `web_search_options`, ...), an image or
+  audio content part, or a value out of range gives `400` with the OpenAI error shape and
+  `param` naming the field. Values that ask for nothing (`n: 1`, `logprobs: false`,
+  `store: false`, `modalities: ["text"]`, `null`) are accepted.
+- **Tools.** With `tools`, llama.cpp's own parser turns the model's output into
+  `message.tool_calls` (`id` `call_...`, `type: "function"`, `function.name`,
+  `function.arguments` as a JSON string) with `finish_reason: "tool_calls"` and `content: null`
+  when there is no text. `tool_choice: "required"` and a named function constrain the output
+  with a grammar, so a call is always produced.
+- **JSON output.** `response_format` `json_schema` (`json_schema.schema`) and `json_object`
+  are enforced by a grammar built by llama.cpp's own JSON-schema converter; the answer is valid
+  JSON for the schema unless it is cut off (`finish_reason: "length"`).
+- **Thinking.** Models that think (Qwen3) put their reasoning in `message.reasoning_content`
+  (and `delta.reasoning_content` when streaming), as `llama-server` does; it counts in
+  `max_tokens`, so a small limit can end in thinking with empty `content` (`finish_reason:
+  "length"`), also with a `response_format`. Turn it off per request with
+  `chat_template_kwargs: {"enable_thinking": false}`; a `response_format` or a required tool
+  call then starts with the answer itself, also on models whose template has no such switch.
+- **Context.** The window is the model's trained length capped at 8192 tokens. A prompt plus
+  `max_tokens` that does not fit is `400 context_length_exceeded` (before anything runs); with
+  no `max_tokens` the answer may use the rest of the window and ends with `finish_reason:
+  "length"`.
+- **Response** (`stream` false): `{"id": "chatcmpl-...", "object": "chat.completion",
+  "created", "model", "choices": [{"index": 0, "message": {"role": "assistant", "content",
+  "reasoning_content"?, "tool_calls"?}, "finish_reason": "stop" | "length" | "tool_calls"}],
+  "usage": {"prompt_tokens", "completion_tokens", "total_tokens"}, "x_diagnostics": {"model",
+  "backend", "fallback_reason", "queue_wait_ms", "inference_ms"}}`. Usage is in every response.
+- **Streaming** (`stream: true`): `text/event-stream` of `data: {...}\n\n` chunks
+  (`object: "chat.completion.chunk"`): a first chunk `delta: {"role": "assistant", "content":
+  ""}`, then deltas (`content`, `reasoning_content`, `tool_calls` with `index`; `id`, `type` and
+  `function.name` only in the first piece of a call, `function.arguments` as fragments), a chunk
+  with `finish_reason`, a last chunk with `choices: []` and `usage` (and `x_diagnostics`), and
+  `data: [DONE]`. A failure before the first token is an ordinary HTTP error; one after it is a
+  `data: {"error": {...}}` event followed by `[DONE]`. A client that disconnects stops the
+  generation.
+- **Queue and dictation.** Chat requests wait in the same single queue as transcription
+  (`queue_max_waiting`, `queue_wait_timeout_ms`, section 4.3). A generation holds the slot only
+  between steps: **a live dictation turn (priority `interactive`, section 4.3) takes the slot
+  before the generation's next prompt chunk or token**, and the generation resumes when the turn
+  has finished. `inference_timeout_ms` bounds a non-streamed chat request; a streamed one is
+  not time-limited (stop it by disconnecting).
+- **Errors** use the envelope of section 6 plus OpenAI's `type` (`invalid_request_error`,
+  `server_error`) and `param` fields; only chat completions errors carry them.
+
 ## 6. Error envelope and codes
 
 Every non-2xx JSON error:
@@ -1184,10 +1283,10 @@ source (`src/api.rs`, `src/audio.rs`, `src/auth.rs`, `src/catalog.rs`,
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `invalid_boost` (too many or too long `boost` words, or a `boost_weight` that is not a number above 0 and at most 10, or sent without words), `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend` |
+| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `invalid_boost` (too many or too long `boost` words, or a `boost_weight` that is not a number above 0 and at most 10, or sent without words), `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend`; chat completions only (section 5e): `invalid_json`, `invalid_request`, `unsupported_parameter`, `unsupported_content_type`, `invalid_value`, `invalid_type`, `missing_required_parameter`, `context_length_exceeded`, `model_not_language`, `model_not_speech` (a language model sent to a speech route) |
 | 401 | `unauthorized` |
 | 403 | `loopback_only` (`/v1/local/shutdown` from a non-loopback caller), `admin_required` (a valid user token used on an admin-only route -- see section 3), `network_not_private` (a non-loopback caller under `network_mode: "lan"`/`"tailscale"` while the live check doesn't currently allow it -- see 3.1) |
-| 404 | `model_not_found`, `operation_not_found`, `model_not_installed` (verify and remove of a never-installed id; **a transcription/translation naming a model that isn't downloaded or isn't a known id at all -- see 4.3**; `GET /v1/models/{id}` for a non-callable id) |
+| 404 | `model_not_found`, `operation_not_found`, `model_not_installed` (verify and remove of a never-installed id; **a transcription/translation or chat completion naming a model that isn't downloaded or isn't a known id at all -- see 4.3**; `GET /v1/models/{id}` for a non-callable id) |
 | 409 | `already_installed`, `operation_conflict`, `operation_finished` (cancelling a terminal operation), `model_in_use` (removing the selected model), `model_not_installed` (select, before install), **`needs_verification`** (select, or a transcription/translation naming a downloaded-but-unverified model -- see 4), `model_load_failed` (select, or a per-request swap whose load failed -- see 4.3; the previously resident model is left untouched), `unowned_model_path` (refusing to remove a file outside the managed store), `model_loading` (select/load of a different model while a background load is already in progress -- see 4.2) |
 | 413 | `audio_too_long` (payload too large) |
 | 422 | `streaming_unsupported` (socket event only, section 5a), `unsupported_capability`, `unsupported_target_language` (translation into a language the model does not offer; also a socket event, section 5a), `engine_unsupported`, `engine_rejected_option`, `prompt_too_long`, `size_mismatch` (import exceeds catalog size), `hash_mismatch` (import/verify SHA-256 or size mismatch) |

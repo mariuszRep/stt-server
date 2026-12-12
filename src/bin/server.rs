@@ -25,6 +25,7 @@ fn bind_overrides(flags: &RunFlags) -> BindOverrides {
         // so it loses precedence to the stored setting rather than forcing
         // the default empty (locked-down) list -- see `App::cors_origins`.
         cors_origins: (!flags.cors_origins.is_empty()).then(|| flags.cors_origins.clone()),
+        models_dir: flags.models_dir.clone(),
     }
 }
 
@@ -1216,6 +1217,7 @@ mod models_cli_tests {
         let dir_for_task = data_dir.clone();
         let task = tokio::spawn(async move {
             let overrides = app::BindOverrides {
+                models_dir: None,
                 host: Some("127.0.0.1".to_owned()),
                 port: Some(port),
                 cors_origins: None,
@@ -1367,6 +1369,7 @@ mod models_cli_tests {
         let dir_for_task = data_dir.clone();
         let task = tokio::spawn(async move {
             let overrides = app::BindOverrides {
+                models_dir: None,
                 host: Some("127.0.0.1".to_owned()),
                 port: None,
                 cors_origins: None,
