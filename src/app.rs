@@ -110,6 +110,9 @@ pub struct App {
     /// Set by `api::run_http_full` while serving; `POST /v1/local/shutdown`
     /// takes it and fires it to trigger axum's graceful shutdown.
     pub shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The models folder `--models-dir` chose, until the setting is changed through the API; see
+    /// `store::models_dir`.
+    pub models_dir: std::sync::RwLock<Option<PathBuf>>,
 }
 
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
@@ -126,6 +129,8 @@ pub struct BindOverrides {
     /// at all, so it can be told apart from an empty stored/default list and
     /// correctly loses precedence to the stored setting.
     pub cors_origins: Option<Vec<String>>,
+    /// CLI `--models-dir`: `ollama`, `default` or a path.
+    pub models_dir: Option<String>,
 }
 
 /// Optional operational limits; `None` means unbounded/no-timeout, matching
@@ -495,6 +500,10 @@ fn reconcile_installed(
             )?;
             continue;
         }
+        // Ollama's folder is compared with the registered rows by `crate::ollama::sync`.
+        if source == crate::store::SOURCE_OLLAMA {
+            continue;
+        }
         let artifact = PathBuf::from(&path);
         // Use the recorded quant (not the model's current default_quant) so a
         // model installed at a non-default quant reconciles against the file
@@ -768,6 +777,16 @@ pub fn open_app_at_full(
         .clone()
         .or(crate::store::read_cors_origins_setting(&db)?)
         .unwrap_or_default();
+    // A folder that is gone (Ollama was uninstalled) must not keep dictation from starting.
+    let models_dir = bind_overrides.models_dir.as_deref().and_then(|choice| {
+        match crate::store::resolve_models_dir(choice) {
+            Ok(dir) => dir.or_else(default_user_models_dir),
+            Err(reason) => {
+                eprintln!("warning: --models-dir {choice} is ignored: {reason}");
+                None
+            }
+        }
+    });
     let network_state = if network_custom {
         crate::network::NetworkReport::custom(&bind_host)
     } else {
@@ -854,6 +873,7 @@ pub fn open_app_at_full(
         cors_origins,
         network_state: std::sync::RwLock::new(network_state),
         shutdown: Mutex::new(None),
+        models_dir: std::sync::RwLock::new(models_dir),
     }))
 }
 
@@ -1416,6 +1436,7 @@ mod recovery_tests {
             dir.clone(),
             RuntimeLimits::default(),
             BindOverrides {
+                models_dir: None,
                 host: Some("0.0.0.0".to_owned()),
                 port: None,
                 cors_origins: None,

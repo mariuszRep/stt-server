@@ -152,6 +152,13 @@ setting (`PATCH /v1/local/config`). A client that wants to tell the user
 where to drop files should read `GET /v1/local/config`'s
 `user_models_dir` rather than hardcoding either path.
 
+The folder can be changed at any time, with `--models-dir <folder>` when the server is started (for
+that process) or `PATCH /v1/local/config` with `{"user_models_dir": "<folder>"}` (stored, applied at
+once, and it replaces a `--models-dir` choice). `<folder>` is `"default"`, `"ollama"` (Ollama's own
+folder: `OLLAMA_MODELS` or `%USERPROFILE%\.ollama\models`, whichever has models) or an absolute
+path. Models the server downloads always go to its data directory, and stay usable whatever this
+folder is.
+
 ## 3. Auth, CORS, LAN mode
 
 - **Auth header:** `Authorization: Bearer <token>`. Every route except
@@ -318,6 +325,15 @@ or descriptors.
   `base_model`, `language_count` (a drop-in has none of these four) and, for
   a catalog model, `recommended` (a model can have a `recommended_rank`
   without being recommended).
+- **Ollama's models:** when the models folder is Ollama's (section 2), the language models Ollama
+  has already downloaded are listed with `source: "ollama"` and their Ollama name as `id`
+  (`qwen3:4b-instruct`), and are used in Ollama's own folder, which this server only reads. The list
+  is brought up to date at startup (in the background), when the folder is changed and on
+  `POST /models/manage/refresh`; Ollama need not be running. `context_length` is the longest context a request gets here, in tokens. A file this
+  server cannot run stays in this list with `unsupported_reason`, is never in `GET /v1/models`, and
+  a request naming it gets `409 model_unsupported`. `DELETE` is refused with
+  `409 model_owned_by_ollama`. The chat template is the one inside the model file; Ollama's own
+  template, system prompt and parameters for the model are not applied.
 - **OpenAI-shaped list:** `GET /v1/models` -- `{"object": "list", "data":
   [{"id", "object": "model", "owned_by": "local", "name": string, "default":
   bool, "capabilities": ControlCapability-map, "languages": [string, ...],
@@ -396,7 +412,7 @@ or descriptors.
   means "unregistered now," not "will never come back." A client that wants
   removal to stick must tell the operator to move or delete the file itself;
   the server has no separate dismiss action.
-- **Refresh (drop-in scan):** `POST /models/manage/refresh` -> `202
+- **Refresh (drop-in scan, and Ollama's models):** `POST /models/manage/refresh` -> `202
   {"operation_id", "state": "queued"}`, polled the same way as
   install/verify.
 

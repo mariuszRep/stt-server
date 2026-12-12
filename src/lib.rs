@@ -22,6 +22,7 @@ pub mod llama_chat;
 pub mod llama_engine;
 pub mod model_cli;
 pub mod network;
+pub mod ollama;
 pub mod operations;
 pub mod queue;
 pub mod realtime;

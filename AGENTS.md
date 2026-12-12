@@ -49,6 +49,7 @@ workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visi
 - `src/chat.rs` (chat completions request checks and response shapes), `src/chat_api.rs` (the route,
   the language-model slot, streaming), `src/llama_chat.rs` (the generation loop over llama.cpp's own
   chat code, wrapped in `vendor/llama-cpp-sys-2/wrapper_chat.*`), `src/llama_engine.rs` (load)
+- `src/ollama.rs` — lists the language models in Ollama's folder and uses them in place (read only)
 - `src/realtime.rs` — live streaming transcription over WebSocket (`GET /v1/realtime`)
 - `src/vad.rs` — offline speech detection (`POST /v1/audio/vad`): pure-Rust Silero v5 forward pass,
   weights in `assets/silero_v5_16k.f32` (exported by `scripts/export_silero_weights.py`; golden

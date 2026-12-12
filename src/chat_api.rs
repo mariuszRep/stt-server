@@ -97,14 +97,19 @@ fn language_model(app: &App, id: &str) -> ApiResult<()> {
             require_installed_verified(app, id).map(drop)
         }
         Ok(_) => Err(not_a_language_model(id)),
-        Err(_) if installed_file(app, id)?.is_some() => Err(not_a_language_model(id)),
-        Err(_) => Err(ApiError::openai(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            Some("model"),
-            format!("The model '{id}' does not exist"),
-        )),
+        Err(_) => match installed_file(app, id)? {
+            Some(file) if file.custom_role() == ModelRole::Language => {
+                require_installed_verified(app, id).map(drop)
+            }
+            Some(_) => Err(not_a_language_model(id)),
+            None => Err(ApiError::openai(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                Some("model"),
+                format!("The model '{id}' does not exist"),
+            )),
+        },
     }
 }
 

@@ -127,6 +127,19 @@ fn backend() -> Result<&'static LlamaBackend, String> {
         .map_err(Clone::clone)
 }
 
+/// Checks that `path` is a chat model this llama.cpp can run, without reading its weights, and
+/// returns the context length it was trained for. `Err` is the reason to show.
+pub fn check_chat_model(path: &Path) -> Result<u32, String> {
+    let params = LlamaModelParams::default()
+        .with_n_gpu_layers(0)
+        .with_no_alloc(true);
+    let (model, _) = load_with(backend()?, path, &params)?;
+    if model.chat_template(None).is_err() {
+        return Err("it has no chat template, so it is not a chat model".to_owned());
+    }
+    Ok(model.n_ctx_train())
+}
+
 /// Loads `path` with `gpu_layers` layers on the GPU and returns llama.cpp's log of the load,
 /// the only place it says which device holds the weights.
 fn load_model(
@@ -135,7 +148,15 @@ fn load_model(
     gpu_layers: u32,
 ) -> Result<(LlamaModel, String), String> {
     let params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
-    let (result, log) = capture_log(|| LlamaModel::load_from_file(backend, path, &params));
+    load_with(backend, path, &params)
+}
+
+fn load_with(
+    backend: &LlamaBackend,
+    path: &Path,
+    params: &LlamaModelParams,
+) -> Result<(LlamaModel, String), String> {
+    let (result, log) = capture_log(|| LlamaModel::load_from_file(backend, path, params));
     match result {
         Ok(model) => Ok((model, log)),
         Err(error) => {
@@ -175,7 +196,12 @@ unsafe extern "C" fn log_sink(
 }
 
 /// Runs `work` and returns llama.cpp's log of it alongside the result.
+/// One at a time: a file being checked and a model being loaded would mix their logs.
 fn capture_log<T>(work: impl FnOnce() -> T) -> (T, String) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     CAPTURED_LOG.lock().expect("captured log poisoned").clear();
     CAPTURING.store(true, Ordering::Release);
     let result = work();

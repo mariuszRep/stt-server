@@ -123,6 +123,11 @@ for `*.gguf` files (ignoring `.part`). For each file:
    if it was active). One whose size or mtime changed is re-hashed and re-probed by this same
    refresh (registering it under a possibly new identity if its content changed architecture/hash).
 
+The folder can also be Ollama's: start the server with `--models-dir ollama`, or send
+`{"user_models_dir": "ollama"}`. The language models Ollama has already downloaded are then listed
+(`src/ollama.rs`, `source: "ollama"`) and used where they are; Ollama's folder is only ever read.
+`default` goes back to this server's own folder.
+
 The operation's `result` (visible on `GET /models/manage/operations/{id}`) lists `registered`,
 `duplicates`, `unsupported`, `removed`, and `changed`.
 

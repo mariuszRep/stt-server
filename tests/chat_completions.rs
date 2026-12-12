@@ -583,6 +583,86 @@ async fn a_language_model_loads_on_first_use_and_stays_until_another_is_asked_fo
     assert!(watch.upgrade().is_none(), "the replaced model was freed");
 }
 
+/// Every file below `folder` with its size and modification time.
+fn listing(folder: &std::path::Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(listing(&path));
+        } else {
+            let info = path.metadata().unwrap();
+            files.push((path, info.len(), info.modified().unwrap()));
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Set `STT_TEST_OLLAMA_MODELS` to an Ollama models folder; every model in it is asked a question.
+#[tokio::test]
+async fn ollamas_own_models_answer_where_they_are() {
+    let Some(folder) = std::env::var_os("STT_TEST_OLLAMA_MODELS").map(PathBuf::from) else {
+        eprintln!("skipped: STT_TEST_OLLAMA_MODELS is not set");
+        return;
+    };
+    let before = listing(&folder);
+    let harness = without_model();
+    let started = std::time::Instant::now();
+    let synced = stt_server::ollama::sync(harness.app(), Some(&folder)).unwrap();
+    eprintln!("checked in {:?}: {synced:?}", started.elapsed());
+    assert!(!synced.registered.is_empty());
+
+    for model in &synced.registered {
+        let id = model["id"].as_str().unwrap();
+        let mut request = question();
+        request["model"] = json!(id);
+        let started = std::time::Instant::now();
+        let (status, answer) = harness.post(request).await;
+        let text = answer["choices"][0]["message"]["content"].clone();
+        eprintln!("{id}: {text} in {:?}", started.elapsed());
+        assert_eq!(status, StatusCode::OK, "{id}: {answer}");
+        assert!(!text.as_str().unwrap().trim().is_empty(), "{id}");
+        // Fine-tunes for text clean-up echo the question, so only chat models must know it.
+        if !id.starts_with("s1-mini") {
+            assert!(text.as_str().unwrap().contains("Paris"), "{id}: {text}");
+        }
+    }
+
+    let id = synced.registered[0]["id"].as_str().unwrap();
+    for (method, path, expected) in [
+        ("GET", format!("/v1/models/{id}"), StatusCode::OK),
+        // Not a speech model, and not this server's to delete.
+        (
+            "POST",
+            format!("/models/manage/{id}/default"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "DELETE",
+            format!("/models/manage/{id}"),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let response = harness
+            .router
+            .clone()
+            .unwrap()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("authorization", format!("Bearer {}", harness.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{method} {path}");
+    }
+    assert_eq!(before, listing(&folder), "Ollama's folder is unchanged");
+}
+
 /// Waits for the next event of a streamed answer, up to `wait`.
 async fn next_event<S>(events: &mut S, wait: Duration) -> Option<Vec<u8>>
 where

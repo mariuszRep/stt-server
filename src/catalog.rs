@@ -283,7 +283,7 @@ pub fn capability_matrix(model: &CatalogModel) -> Value {
 
 /// What chat completions honour on every language model. Tool calls depend on the model's chat
 /// template, so they are known only once llama.cpp has read it.
-fn language_capabilities() -> Value {
+pub fn language_capabilities() -> Value {
     let supported = json!({"status": "supported"});
     json!({
         "streaming": supported,

@@ -1,7 +1,7 @@
 ---
 id: goal:stt-server:chat-completions
 title: Chat completions
-status: approved
+status: done
 description: Serve installed GGUF language models through /v1/chat/completions with streaming, tools and JSON schema.
 ---
 
