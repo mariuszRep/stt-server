@@ -56,6 +56,9 @@ pub struct Journal {
     pub network_mode: String,
     pub old_sha256: String,
     pub new_sha256: String,
+    /// The DLLs that go beside the executable with it (from `libraries.sha256`).
+    #[serde(default)]
+    pub libraries: Vec<selfupdate::LibraryChecksum>,
     pub database_existed: bool,
     pub database_sha256: Option<String>,
     pub ready_timeout_seconds: u64,
@@ -79,6 +82,18 @@ impl Journal {
     }
     pub fn worker(&self) -> PathBuf {
         self.work_dir.join("recovery.exe")
+    }
+    /// The new DLL, staged and verified before anything is replaced.
+    fn candidate_library(&self, name: &str) -> PathBuf {
+        self.work_dir.join("candidate-libraries").join(name)
+    }
+    /// The installed DLL as it was, beside `recovery.exe` (which needs it to start).
+    fn previous_library(&self, name: &str) -> PathBuf {
+        self.work_dir.join(name)
+    }
+    /// Where the installed DLL is renamed aside to while the new one takes its place.
+    fn retired_library(&self, name: &str) -> PathBuf {
+        self.work_dir.join("retired-libraries").join(name)
     }
     pub fn snapshot(&self) -> PathBuf {
         self.work_dir.join("state.snapshot")
@@ -691,6 +706,47 @@ fn restore_binary(journal: &Journal) -> Result<()> {
     atomic_replace(&staged, &journal.launch.executable)
 }
 
+/// Swap the new DLLs in beside the executable. The running CLI holds the installed ones open, so
+/// each is renamed aside (not overwritten) first. Every candidate is checked before any is moved.
+fn replace_libraries(journal: &Journal) -> Result<()> {
+    let folder = journal
+        .launch
+        .executable
+        .parent()
+        .ok_or("Executable has no directory")?;
+    for library in &journal.libraries {
+        checked_hash(&journal.candidate_library(&library.name), &library.sha256)?;
+    }
+    fs::create_dir_all(journal.work_dir.join("retired-libraries")).map_err(err)?;
+    for library in &journal.libraries {
+        let live = folder.join(&library.name);
+        if live.exists() {
+            atomic_replace(&live, &journal.retired_library(&library.name))?;
+        }
+        atomic_replace(&journal.candidate_library(&library.name), &live)?;
+    }
+    Ok(())
+}
+/// Undo [`replace_libraries`], however far it got: a DLL that was renamed aside goes back; one
+/// that did not exist before is removed. Safe to run again after an interruption.
+fn restore_libraries(journal: &Journal) -> Result<()> {
+    let folder = journal
+        .launch
+        .executable
+        .parent()
+        .ok_or("Executable has no directory")?;
+    for library in &journal.libraries {
+        let live = folder.join(&library.name);
+        let retired = journal.retired_library(&library.name);
+        if retired.exists() {
+            atomic_replace(&retired, &live)?;
+        } else if !journal.previous_library(&library.name).exists() && live.exists() {
+            fs::remove_file(&live).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 async fn apply(journal: &mut Journal) -> Result<()> {
     journal.advance(Phase::Stopping)?;
     stop(journal).await?;
@@ -699,6 +755,7 @@ async fn apply(journal: &mut Journal) -> Result<()> {
         snapshot_database(journal)?;
         journal.advance(Phase::Replacing)?;
         replace_binary(journal)?;
+        replace_libraries(journal)?;
         journal.advance(Phase::Validating)?;
     }
     start(journal)?;
@@ -716,6 +773,7 @@ async fn rollback(journal: &mut Journal) -> Result<()> {
     {
         let _server_lock = discovery::acquire_lock(&journal.data_dir).map_err(err)?;
         restore_binary(journal)?;
+        restore_libraries(journal)?;
         restore_database(journal)?;
     }
     if journal.was_running {
@@ -872,6 +930,13 @@ fn validate_journal(journal: &Journal, data_dir: &Path) -> Result<()> {
     {
         return Err("Invalid update artifact paths".into());
     }
+    if !journal
+        .libraries
+        .iter()
+        .all(|library| selfupdate::is_library_name(&library.name))
+    {
+        return Err("Invalid library names in the update journal".into());
+    }
     checked_hash(&journal.worker(), &journal.old_sha256)
 }
 
@@ -986,8 +1051,22 @@ async fn prepare_with_id(
         .await
         .map_err(err)?;
     atomic_replace(&staged, &work_dir.join("candidate.exe"))?;
+    let libraries = selfupdate::download_libraries(
+        &reqwest::Client::new(),
+        release,
+        &work_dir.join("candidate-libraries"),
+    )
+    .await
+    .map_err(err)?;
     copy_sync(&executable, &work_dir.join("previous.exe"))?;
     copy_sync(&executable, &work_dir.join("recovery.exe"))?;
+    // recovery.exe runs from the work folder and needs the installed DLLs beside it to start.
+    for library in &libraries {
+        let installed = executable.with_file_name(&library.name);
+        if installed.exists() {
+            copy_sync(&installed, &work_dir.join(&library.name))?;
+        }
+    }
     let network_mode = if let Some(body) = &baseline {
         body["network_mode"]
             .as_str()
@@ -1013,6 +1092,7 @@ async fn prepare_with_id(
         network_mode,
         old_sha256: sha256_file(&executable).map_err(err)?,
         new_sha256: String::new(),
+        libraries,
         database_existed: data_dir.join("state.db").exists(),
         database_sha256: None,
         ready_timeout_seconds: timeout,
@@ -1193,6 +1273,7 @@ mod tests {
             network_mode: "local".into(),
             old_sha256: String::new(),
             new_sha256: String::new(),
+            libraries: Vec::new(),
             database_existed: false,
             database_sha256: None,
             ready_timeout_seconds: 5,
@@ -1471,6 +1552,76 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), b"old exe bytes");
 
         let _ = fs::remove_dir_all(&journal.data_dir);
+    }
+
+    // --- replace_libraries / restore_libraries: the DLLs go in beside the exe
+    // with it, and come back out together. ---
+
+    /// An install folder holding `existing.dll` (old), and a journal that would
+    /// install `existing.dll` (new) and `added.dll` (new, not there before).
+    fn journal_with_libraries(label: &str) -> Journal {
+        let data_dir = temp_dir(label);
+        let work_dir = data_dir.join("work");
+        fs::create_dir_all(work_dir.join("candidate-libraries")).unwrap();
+        fs::write(data_dir.join("existing.dll"), b"old existing").unwrap();
+        let mut journal = sample_journal(work_dir, data_dir.clone());
+        journal.launch.executable = data_dir.join("stt-server.exe");
+        for (name, bytes) in [
+            ("existing.dll", &b"new existing"[..]),
+            ("added.dll", b"new added"),
+        ] {
+            fs::write(journal.candidate_library(name), bytes).unwrap();
+            journal.libraries.push(selfupdate::LibraryChecksum {
+                name: name.into(),
+                sha256: sha256_file(&journal.candidate_library(name)).unwrap(),
+            });
+        }
+        // What prepare() keeps beside recovery.exe.
+        fs::copy(
+            data_dir.join("existing.dll"),
+            journal.previous_library("existing.dll"),
+        )
+        .unwrap();
+        journal
+    }
+
+    #[test]
+    fn libraries_land_beside_the_exe_and_restore_undoes_them() {
+        let journal = journal_with_libraries("libs-swap");
+        let folder = journal.data_dir.clone();
+
+        replace_libraries(&journal).unwrap();
+        assert_eq!(
+            fs::read(folder.join("existing.dll")).unwrap(),
+            b"new existing"
+        );
+        assert_eq!(fs::read(folder.join("added.dll")).unwrap(), b"new added");
+
+        restore_libraries(&journal).unwrap();
+        assert_eq!(
+            fs::read(folder.join("existing.dll")).unwrap(),
+            b"old existing"
+        );
+        assert!(!folder.join("added.dll").exists());
+
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_corrupt_candidate_library_is_refused_before_any_library_moves() {
+        let journal = journal_with_libraries("libs-corrupt");
+        let folder = journal.data_dir.clone();
+        fs::write(journal.candidate_library("added.dll"), b"tampered").unwrap();
+
+        let error = replace_libraries(&journal).unwrap_err();
+        assert!(error.contains("hash mismatch"));
+        assert_eq!(
+            fs::read(folder.join("existing.dll")).unwrap(),
+            b"old existing"
+        );
+        assert!(!folder.join("added.dll").exists());
+
+        let _ = fs::remove_dir_all(&folder);
     }
 
     // --- Windows verbatim paths and failure cleanup ---

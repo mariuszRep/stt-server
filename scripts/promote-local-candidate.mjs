@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyLibraries } from './release-libraries.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const [version, sha] = process.argv.slice(2);
@@ -50,6 +51,13 @@ if (actual !== expected) {
   console.error(`Checksum mismatch: candidate says ${expected}, file is ${actual}.`);
   process.exit(1);
 }
+let libraryFiles;
+try {
+  libraryFiles = verifyLibraries(dir);
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
 const cargoVersion = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(/^version = "(.*)"/m)[1];
 if (cargoVersion !== version) {
   console.error(`Cargo.toml says ${cargoVersion}, but the release is ${version}. Bump it and run UAT again.`);
@@ -81,6 +89,7 @@ if (existing.status !== 0 || JSON.parse(existing.stdout).isDraft) {
     join(dir, 'stt-server.exe'),
     join(dir, 'stt-server.exe.sha256'),
     join(dir, 'manifest.json'),
+    ...libraryFiles,
   ]);
 }
 attempt('gh', ['release', 'delete', candidateTag, '--repo', repo, '--yes', '--cleanup-tag']);

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageLibraries } from './release-libraries.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const repo = 'mariuszRep/stt-server';
@@ -33,7 +34,8 @@ const tag = `candidate-${sha}`;
 run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'scripts/build-local.ps1']);
 
 const targetDir = process.env.CARGO_TARGET_DIR || join(root, 's');
-const built = join(targetDir, 'release', 'stt-server.exe');
+const releaseDir = join(targetDir, 'release');
+const built = join(releaseDir, 'stt-server.exe');
 if (!existsSync(built)) {
   console.error(`Expected ${built} after the build.`);
   process.exit(1);
@@ -45,6 +47,13 @@ mkdirSync(dist, { recursive: true });
 copyFileSync(built, join(dist, 'stt-server.exe'));
 const digest = createHash('sha256').update(readFileSync(join(dist, 'stt-server.exe'))).digest('hex');
 writeFileSync(join(dist, 'stt-server.exe.sha256'), `${digest} *stt-server.exe\n`);
+let libraryFiles;
+try {
+  libraryFiles = stageLibraries(releaseDir, dist);
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
 writeFileSync(join(dist, 'manifest.json'), `${JSON.stringify({
   commit: sha,
   builder: `local/${process.env.USERNAME || 'unknown'}`,
@@ -62,6 +71,7 @@ run('gh', [
   join(dist, 'stt-server.exe'),
   join(dist, 'stt-server.exe.sha256'),
   join(dist, 'manifest.json'),
+  ...libraryFiles,
 ]);
 rmSync(dist, { recursive: true, force: true });
 

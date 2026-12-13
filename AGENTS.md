@@ -121,7 +121,7 @@ from `whisper-vibes/` (vt lives there and finds this repo beside it), never from
 ```text
 npm run vt -- server dev                 local gate (scripts/dev-gate.ps1): fmt, clippy, tests
 npm run vt -- server uat [--local]       build the candidate; store it as a private draft release
-                                         candidate-<sha> with stt-server.exe, .sha256, manifest.json
+                                         candidate-<sha> with stt-server.exe, .sha256, manifest.json, DLLs
                                          (--local builds with scripts/build-local.ps1: zero Actions minutes)
 human acceptance                         install the candidate and test it by hand
 npm run vt -- server prod <ver> [--local]  tag the tested SHA; release.yml (or --local) promotes those exact
@@ -130,8 +130,13 @@ npm run vt -- server prod <ver> [--local]  tag the tested SHA; release.yml (or -
 
 - The version in `Cargo.toml` must equal the release version when UAT runs; `prod` refuses
   to promote a candidate whose `Cargo.toml` disagrees.
-- Release assets are `stt-server.exe`, `stt-server.exe.sha256` and `manifest.json`. The
-  self-updater (`update check` / `update install`) reads them from this repository's releases.
+- Release assets are `stt-server.exe`, `stt-server.exe.sha256`, `manifest.json`, the ten DLLs
+  the exe needs beside it (`ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-vulkan.dll`,
+  `llama.dll`, `llama-common.dll`, `mtmd.dll`, `MSVCP140.dll`, `VCRUNTIME140.dll`,
+  `VCRUNTIME140_1.dll`, each its own asset) and `libraries.sha256` (one `<sha256> *<name>` line per
+  DLL, in that order; list and checks in `scripts/release-libraries.mjs`). The self-updater
+  (`update check` / `update install`) reads them from this repository's releases and installs the
+  DLLs beside the exe in the same transaction as the exe swap, rolling all of them back together.
 
 ## Rules
 
