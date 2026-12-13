@@ -28,6 +28,9 @@ pub const MAX_CONTEXT: u32 = 8192;
 /// Tokens given to the model in one decode call while it reads the prompt.
 const PROMPT_BATCH: usize = 512;
 
+/// `LLAMA_RS_DECODE_EXCEPTION` of `wrapper_chat.h`; bindgen does not export the macro.
+const DECODE_EXCEPTION: i32 = -1000;
+
 /// The chat templates of one loaded model.
 pub struct ChatTemplates(NonNull<sys::llama_rs_chat_templates>);
 
@@ -118,7 +121,7 @@ impl Turn {
 
     fn sample(&mut self, context: &Context) -> Result<sys::llama_token, ChatError> {
         let token =
-            unsafe { sys::llama_rs_chat_turn_sample(self.0.as_ptr(), context.0.as_ptr(), -1) };
+            unsafe { sys::llama_rs_chat_turn_sample(self.0.as_ptr(), context.raw.as_ptr(), -1) };
         if token < 0 {
             return Err(ChatError::Failed("sampling failed".to_owned()));
         }
@@ -162,7 +165,11 @@ struct Parsed {
 }
 
 /// A llama.cpp context: the key-value cache of one request.
-struct Context(NonNull<sys::llama_context>);
+struct Context {
+    raw: NonNull<sys::llama_context>,
+    /// llama.cpp threw while using it: freeing it would throw again, where nothing can catch it.
+    broken: bool,
+}
 
 impl Context {
     fn new(model: &LlamaModel, window: usize) -> Result<Self, ChatError> {
@@ -176,14 +183,29 @@ impl Context {
         params.no_perf = true;
         let context = unsafe { sys::llama_init_from_model(raw_model(model), params) };
         NonNull::new(context)
-            .map(Self)
+            .map(|raw| Self { raw, broken: false })
             .ok_or_else(|| ChatError::Failed("llama.cpp could not create a context".to_owned()))
     }
 
     fn decode(&mut self, tokens: &mut [sys::llama_token]) -> Result<(), ChatError> {
-        let batch = unsafe { sys::llama_batch_get_one(tokens.as_mut_ptr(), tokens.len() as i32) };
-        match unsafe { sys::llama_decode(self.0.as_ptr(), batch) } {
+        let mut error = std::ptr::null_mut();
+        let status = unsafe {
+            sys::llama_rs_decode(
+                self.raw.as_ptr(),
+                tokens.as_mut_ptr(),
+                tokens.len() as i32,
+                &mut error,
+            )
+        };
+        match status {
             0 => Ok(()),
+            DECODE_EXCEPTION => {
+                self.broken = true;
+                let reason = take_string(error).unwrap_or_default();
+                Err(ChatError::Failed(format!(
+                    "the model stopped with an error: {reason}"
+                )))
+            }
             code => Err(ChatError::Failed(format!("llama_decode failed ({code})"))),
         }
     }
@@ -191,7 +213,9 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { sys::llama_free(self.0.as_ptr()) };
+        if !self.broken {
+            unsafe { sys::llama_free(self.raw.as_ptr()) };
+        }
     }
 }
 

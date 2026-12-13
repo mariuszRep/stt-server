@@ -4262,7 +4262,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote);
 
         // Submit at least every 100 nodes, in case there are workloads without as much matmul.
-        device->max_nodes_per_submit = 100;
+        // LOCAL PATCH (stt-server): an integrated GPU gets at most 8. 100 nodes of a 4B model with a 6000-token context
+        // take an Iris Xe longer than Windows allows one submission, and the device is lost.
+        device->max_nodes_per_submit = device->uma ? 8 : 100;
         const char* GGML_VK_MAX_NODES_PER_SUBMIT = getenv("GGML_VK_MAX_NODES_PER_SUBMIT");
         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);

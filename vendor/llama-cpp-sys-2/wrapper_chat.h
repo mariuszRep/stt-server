@@ -50,6 +50,12 @@ void llama_rs_chat_turn_accept_prompt(
     const llama_token * tokens,
     size_t count);
 
+// `llama_decode` of `count` tokens that follow what `ctx` has already read. A C++ exception (a lost
+// graphics device) becomes LLAMA_RS_DECODE_EXCEPTION with its message in `*error` (free with
+// llama_rs_string_free); the context must not be used or freed after it.
+#define LLAMA_RS_DECODE_EXCEPTION (-1000)
+int32_t llama_rs_decode(struct llama_context * ctx, llama_token * tokens, int32_t count, char ** error);
+
 // Samples the next token from the logits at `idx` of `ctx` and accepts it. Returns -1 on failure.
 llama_token llama_rs_chat_turn_sample(
     struct llama_rs_chat_turn * turn,
