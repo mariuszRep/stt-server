@@ -44,6 +44,9 @@ pub struct App {
     pub loading: Arc<Mutex<Option<LoadingStatus>>>,
     /// The language model that chat completions run on; loaded by the first request that names it.
     pub language: Mutex<Option<LoadedLanguage>>,
+    /// One language-model load at a time. Loading runs beside the inference queue, not in it, so a
+    /// model being loaded never holds up speech; a request already running keeps its own handle.
+    pub language_loading: tokio::sync::Mutex<()>,
     /// Live (loaded-model) capability view cached per model id, the moment it
     /// is loaded -- by the startup reload below, by `select_model` (setting
     /// the default), or by an on-demand per-request swap in
@@ -855,6 +858,7 @@ pub fn open_app_at_full(
         token,
         user_token,
         inference: InferenceQueue::new(),
+        language_loading: tokio::sync::Mutex::new(()),
         vad_slots: tokio::sync::Semaphore::new(2),
         speaker_slots: tokio::sync::Semaphore::new(2),
         diarize_slots: tokio::sync::Semaphore::new(1),

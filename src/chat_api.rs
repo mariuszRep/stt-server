@@ -127,16 +127,27 @@ fn not_a_language_model(id: &str) -> ApiError {
 /// model is freed first, so two never share memory. Called with the inference slot held, so
 /// nothing is generating.
 async fn bind_language_model(app: &App, id: &str) -> ApiResult<Arc<LoadedLlama>> {
-    let ready = app
+    if let Some(loaded) = ready_language_model(app, id)? {
+        return Ok(loaded);
+    }
+    let _loading = app.language_loading.lock().await;
+    if let Some(loaded) = ready_language_model(app, id)? {
+        return Ok(loaded);
+    }
+    load_language_model(app, id).await
+}
+
+fn ready_language_model(app: &App, id: &str) -> ApiResult<Option<Arc<LoadedLlama>>> {
+    Ok(app
         .language
         .lock()
         .map_err(internal)?
         .as_ref()
         .filter(|language| language.id == id)
-        .and_then(|language| language.engine.loaded());
-    if let Some(loaded) = ready {
-        return Ok(loaded);
-    }
+        .and_then(|language| language.engine.loaded()))
+}
+
+async fn load_language_model(app: &App, id: &str) -> ApiResult<Arc<LoadedLlama>> {
     let path = require_installed_verified(app, id)?.path;
     let preference = backend_preference(app)?;
     *app.language.lock().map_err(internal)? = None;
@@ -316,6 +327,8 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
     })?;
     let request = ChatRequest::parse(&body)?;
     language_model(&app, &request.model)?;
+    // Loaded before the request takes its place in the queue, so speech is not held up meanwhile.
+    let loaded = bind_language_model(&app, &request.model).await?;
 
     let limits = *app.limits.read().map_err(internal)?;
     let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
@@ -324,7 +337,6 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
         .acquire(Priority::Normal, limits.queue_max_waiting, wait_timeout)
         .await
         .map_err(queue_api_error)?;
-    let loaded = bind_language_model(&app, &request.model).await?;
 
     let cancel = Arc::new(AtomicBool::new(false));
     let completion = Arc::new(Completion::new(&request.model));
@@ -420,16 +432,18 @@ pub async fn load_model(
     let language = language_model(&app, &id).is_ok();
     let limits = *app.limits.read().map_err(internal)?;
     let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
-    let (_permit, _) = app
-        .inference
-        .acquire(Priority::Normal, limits.queue_max_waiting, wait_timeout)
-        .await
-        .map_err(queue_api_error)?;
     let started = Instant::now();
+    // A language model loads beside the inference queue, so speech keeps running meanwhile; a
+    // speech model shares its engine with transcription and still waits for its turn.
     let kind = if language {
         bind_language_model(&app, &id).await?;
         "llm"
     } else {
+        let (_permit, _) = app
+            .inference
+            .acquire(Priority::Normal, limits.queue_max_waiting, wait_timeout)
+            .await
+            .map_err(queue_api_error)?;
         crate::api::bind_or_swap_model(&app, &id, wait_timeout).await?;
         "speech"
     };
@@ -452,20 +466,29 @@ pub async fn unload_one(
     authorize(&headers, &app, AccessLevel::User)?;
     let limits = *app.limits.read().map_err(internal)?;
     let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
-    let (_permit, _) = app
-        .inference
-        .acquire(Priority::Normal, None, wait_timeout)
-        .await
-        .map_err(queue_api_error)?;
     let mut unloaded = false;
+    // A language model is dropped at once: a request still running on it keeps its own handle and
+    // the memory is freed when it ends. The speech model waits for a running request first.
     {
+        let _loading = app.language_loading.lock().await;
         let mut language = app.language.lock().map_err(internal)?;
         if language.as_ref().is_some_and(|loaded| loaded.id == id) {
             *language = None;
             unloaded = true;
         }
     }
-    {
+    let speech_loaded = app
+        .loaded
+        .lock()
+        .map_err(internal)?
+        .as_ref()
+        .is_some_and(|loaded| loaded.id == id);
+    if speech_loaded {
+        let (_permit, _) = app
+            .inference
+            .acquire(Priority::Normal, None, wait_timeout)
+            .await
+            .map_err(queue_api_error)?;
         let mut speech = app.loaded.lock().map_err(internal)?;
         if speech.as_ref().is_some_and(|loaded| loaded.id == id) {
             *speech = None;
