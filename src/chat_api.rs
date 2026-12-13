@@ -405,3 +405,74 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
         .body(Body::from(answer.to_string()))
         .map_err(internal)
 }
+
+/// `POST /models/manage/{id}/load`: loads a model now, so the request that needs it does not wait for it. The application decides when (a
+/// workflow that starts loads the models its steps use) and lets it go with `POST /models/manage/{id}/unload`. A language model and a speech
+/// model stay loaded side by side; loading another language model replaces the one that was loaded, as a chat request naming it would.
+/// Like a request, it waits its turn in the inference queue, so it never interrupts one that runs. Loading is using the model: a user's token
+/// is enough.
+pub async fn load_model(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    authorize(&headers, &app, AccessLevel::User)?;
+    let language = language_model(&app, &id).is_ok();
+    let limits = *app.limits.read().map_err(internal)?;
+    let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
+    let (_permit, _) = app
+        .inference
+        .acquire(Priority::Normal, limits.queue_max_waiting, wait_timeout)
+        .await
+        .map_err(queue_api_error)?;
+    let started = Instant::now();
+    let kind = if language {
+        bind_language_model(&app, &id).await?;
+        "llm"
+    } else {
+        crate::api::bind_or_swap_model(&app, &id, wait_timeout).await?;
+        "speech"
+    };
+    Ok(axum::Json(json!({
+        "model": id,
+        "kind": kind,
+        "loaded": true,
+        "load_ms": started.elapsed().as_millis() as u64,
+    })))
+}
+
+/// `POST /models/manage/{id}/unload`: frees the model's memory if it is the loaded language or speech model (the speech model's saved default
+/// is kept: the next request that needs it loads it again). Unloading a model that is not loaded changes nothing. It waits for a request that
+/// runs to finish first.
+pub async fn unload_one(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    authorize(&headers, &app, AccessLevel::User)?;
+    let limits = *app.limits.read().map_err(internal)?;
+    let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
+    let (_permit, _) = app
+        .inference
+        .acquire(Priority::Normal, None, wait_timeout)
+        .await
+        .map_err(queue_api_error)?;
+    let mut unloaded = false;
+    {
+        let mut language = app.language.lock().map_err(internal)?;
+        if language.as_ref().is_some_and(|loaded| loaded.id == id) {
+            *language = None;
+            unloaded = true;
+        }
+    }
+    {
+        let mut speech = app.loaded.lock().map_err(internal)?;
+        if speech.as_ref().is_some_and(|loaded| loaded.id == id) {
+            *speech = None;
+            unloaded = true;
+        }
+    }
+    Ok(axum::Json(
+        json!({"model": id, "unloaded": unloaded, "loaded": false}),
+    ))
+}
