@@ -432,10 +432,7 @@ mod tests {
                 crate::speaker::WEIGHTS_SHA256,
                 include_bytes!("../assets/campplus_vox_16k.f16"),
             ),
-            (
-                crate::vad::WEIGHTS_SHA256,
-                include_bytes!("../assets/silero_v5_16k.f32"),
-            ),
+            (crate::vad::WEIGHTS_SHA256, stt_audio::silero::WEIGHTS),
         ];
         for (builtin, (sha256, bytes)) in builtins().iter().zip(weights) {
             assert_eq!(builtin.sha256, sha256);

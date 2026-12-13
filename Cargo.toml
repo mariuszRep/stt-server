@@ -8,7 +8,11 @@ license = "MIT"
 name = "stt_server"
 path = "src/lib.rs"
 
+[workspace]
+members = ["crates/stt-audio"]
+
 [dependencies]
+stt-audio = { path = "crates/stt-audio" }
 transcribe-cpp = { version = "=0.2.3", default-features = false, features = ["vulkan"] }
 hound = "=3.5.1"
 rubato = "=0.16.2"
