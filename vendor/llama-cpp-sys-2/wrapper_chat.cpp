@@ -286,6 +286,21 @@ extern "C" void llama_rs_chat_turn_accept_prompt(
     }
 }
 
+extern "C" int32_t llama_rs_decode(struct llama_context * ctx, llama_token * tokens, int32_t count, char ** error) {
+    *error = nullptr;
+    try {
+        const int32_t status = llama_decode(ctx, llama_batch_get_one(tokens, count));
+        // The GPU works on after llama_decode returns; its errors come out of the wait.
+        llama_synchronize(ctx);
+        return status;
+    } catch (const std::exception & exception) {
+        *error = dup_error(exception.what());
+    } catch (...) {
+        *error = dup_error("unknown error");
+    }
+    return LLAMA_RS_DECODE_EXCEPTION;
+}
+
 extern "C" llama_token llama_rs_chat_turn_sample(
         struct llama_rs_chat_turn * turn,
         struct llama_context * ctx,

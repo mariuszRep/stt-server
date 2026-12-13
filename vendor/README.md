@@ -46,7 +46,7 @@ meets the ggml 0.20.2 that `transcribe-cpp-sys` links statically into the execut
 | `llama-cpp-2` | `=0.1.161`, features `common`, `dynamic-link`, `vulkan`, `mtmd` (no defaults) | crates.io |
 | `llama-cpp-sys-2` | `=0.1.161`, here as `vendor/llama-cpp-sys-2` | llama.cpp commit `d81235049384534c167caea52b85a694f6103d14` (2026-10-05, "llama.cpp : bump version to 0.6.0 (#29997)"), the submodule at `utilityai/llama-cpp-rs` commit `e7af607ebd5ec2932709ef918c17cca2f9b0fce4` |
 
-`vendor/llama-cpp-sys-2` is the published package plus three changes, each marked `LOCAL PATCH (stt-server)`:
+`vendor/llama-cpp-sys-2` is the published package plus four changes, each marked `LOCAL PATCH (stt-server)`:
 
 1. `build.rs`, `windows_build_root`: the CMake build and its install prefix move to a short real directory,
    `lcs\<hash>` under `%LOCALAPPDATA%`, else `%TEMP%`, else `%USERPROFILE%` (`scripts/build-local.ps1` clears
@@ -67,7 +67,12 @@ meets the ggml 0.20.2 that `transcribe-cpp-sys` links statically into the execut
    exactly what `llama-server` calls for a chat completion (`common_chat_templates_init/apply`,
    `common_chat_msgs_parse_oaicompat`, `common_chat_tools_parse_oaicompat`, `common_chat_parse` with the PEG
    parser, `common_chat_msg_diff`, and `common_sampler_*` with the lazy grammar and trigger tokens). No parser is
-   written here. `src/llama_chat.rs` drives it; `src/llama_engine.rs` holds the model.
+   written here. `src/llama_chat.rs` drives it; `src/llama_engine.rs` holds the model. `llama_rs_decode` is there
+   too: `llama_decode` with C++ exceptions turned into an error, because one that reaches Rust ends the process.
+4. `llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp`: an integrated GPU gets its work in pieces of at most 8 graph
+   nodes instead of 100. On an Iris Xe a 6000-token prompt of a 4B model otherwise ran past Windows' limit for one
+   submission and the device was lost; the smaller pieces took the same time. `GGML_VK_MAX_NODES_PER_SUBMIT` in the
+   environment still overrides it, which is how the loss can be provoked (set it to 100).
 
 Things to know when building or shipping it:
 
