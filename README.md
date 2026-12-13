@@ -417,9 +417,11 @@ rule.
 **Self-update** (`src/selfupdate.rs` for the release check/download, `src/update_transaction.rs`
 for the journalled apply/recovery): the release source is GitHub Releases of this repo,
 overridable via `STT_SERVER_UPDATE_URL` (used to rehearse against a local/mock server while the
-repo is private). A release must publish exactly two assets, under these exact names:
-`stt-server.exe` and `stt-server.exe.sha256` (a `sha256sum`-style text file: the hex
-digest, optionally followed by whitespace and a filename). `update install` without `--yes`
+repo is private). A release must publish, under these exact names: `stt-server.exe`,
+`stt-server.exe.sha256` (a `sha256sum`-style text file: the hex digest, optionally followed by
+whitespace and a filename) and `libraries.sha256` (one `<sha256> *<name>` line per DLL that belongs
+beside the exe, each DLL being its own asset). The DLLs are verified and installed beside the exe in
+the same transaction, and restored with it on rollback. `update install` without `--yes`
 downloads and verifies nothing -- it only reports whether a newer version exists and what
 installing it would do.
 

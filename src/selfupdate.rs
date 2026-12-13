@@ -11,6 +11,8 @@
 //!   (`EXE_ASSET_NAME`) and a sibling text file with its SHA-256 hex digest
 //!   (`CHECKSUM_ASSET_NAME`, the same convention as `sha256sum` output: hex
 //!   digest, optionally followed by whitespace and a filename).
+//! - A release also publishes `LIBRARIES_ASSET_NAME`: one `<sha256> *<name>`
+//!   line per DLL the executable needs beside it, each DLL being its own asset.
 //! - Nothing here ever overwrites the running executable directly: the new
 //!   binary is always fully downloaded and hash-verified into a staging file
 //!   first ([`download_and_verify`]), and swapped in only by [`replace_exe`],
@@ -31,6 +33,8 @@ use crate::verify::sha256_file;
 /// Asset names a release must publish for `stt-server` to recognize it.
 pub const EXE_ASSET_NAME: &str = "stt-server.exe";
 pub const CHECKSUM_ASSET_NAME: &str = "stt-server.exe.sha256";
+/// The SHA-256 and file name of every DLL that belongs beside the executable.
+pub const LIBRARIES_ASSET_NAME: &str = "libraries.sha256";
 
 /// Default production release source: the GitHub API's "latest release" for
 /// this repo. Overridable via `STT_SERVER_UPDATE_URL` so tests (and a rehearsal
@@ -60,6 +64,10 @@ pub struct ReleaseInfo {
     pub version: String,
     pub exe: ReleaseAsset,
     pub checksum: ReleaseAsset,
+    /// `libraries.sha256`.
+    pub libraries: ReleaseAsset,
+    /// Every asset of the release; the DLLs named by `libraries` are found here.
+    pub assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,20 +90,22 @@ struct RawRelease {
 pub fn parse_release(body: &str) -> Result<ReleaseInfo, String> {
     let raw: RawRelease =
         serde_json::from_str(body).map_err(|error| format!("invalid release JSON: {error}"))?;
-    let find = |name: &str| -> Option<ReleaseAsset> {
-        raw.assets
-            .iter()
-            .find(|asset| asset.name == name)
-            .map(|asset| ReleaseAsset {
-                name: asset.name.clone(),
-                url: asset.browser_download_url.clone(),
-                size: asset.size,
-            })
-    };
+    let assets: Vec<ReleaseAsset> = raw
+        .assets
+        .into_iter()
+        .map(|asset| ReleaseAsset {
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+        })
+        .collect();
+    let find = |name: &str| assets.iter().find(|asset| asset.name == name).cloned();
     let exe = find(EXE_ASSET_NAME)
         .ok_or_else(|| format!("release is missing required asset '{EXE_ASSET_NAME}'"))?;
     let checksum = find(CHECKSUM_ASSET_NAME)
         .ok_or_else(|| format!("release is missing required asset '{CHECKSUM_ASSET_NAME}'"))?;
+    let libraries = find(LIBRARIES_ASSET_NAME)
+        .ok_or_else(|| format!("release is missing required asset '{LIBRARIES_ASSET_NAME}'"))?;
     let version = raw
         .tag_name
         .strip_prefix('v')
@@ -105,6 +115,8 @@ pub fn parse_release(body: &str) -> Result<ReleaseInfo, String> {
         version,
         exe,
         checksum,
+        libraries,
+        assets,
     })
 }
 
@@ -241,6 +253,116 @@ pub fn parse_checksum_body(body: &str) -> Option<String> {
     body.split_whitespace().next().map(str::to_lowercase)
 }
 
+async fn sha256_of(path: &Path) -> Result<String, UpdateError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || sha256_file(&path))
+        .await
+        .map_err(|error| UpdateError::Io(error.to_string()))?
+        .map_err(|error| UpdateError::Io(error.to_string()))
+}
+
+/// One line of `libraries.sha256`: a DLL that belongs beside the executable.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct LibraryChecksum {
+    pub name: String,
+    /// Lower-case hex SHA-256.
+    pub sha256: String,
+}
+
+/// A library name is a bare `.dll` file name: it is joined onto the install folder, so it
+/// must never carry a path or name the executable itself.
+pub fn is_library_name(name: &str) -> bool {
+    name.len() > ".dll".len()
+        && name.to_ascii_lowercase().ends_with(".dll")
+        && !name.contains(['/', '\\', ':'])
+        && name != "."
+        && name != ".."
+}
+
+/// Parse `libraries.sha256`: `<sha256 hex> *<file name>` per line (`sha256sum`'s binary
+/// mode; the `*` may be a second space). Blank lines are skipped. Rejects a bad digest, a name
+/// that is not a bare `.dll` file name, a repeated name and an empty list.
+pub fn parse_libraries_body(body: &str) -> Result<Vec<LibraryChecksum>, String> {
+    let mut libraries: Vec<LibraryChecksum> = Vec::new();
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (digest, rest) = line
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| format!("libraries checksum line has no file name: {line}"))?;
+        let name = rest.trim_start().trim_start_matches('*');
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "libraries checksum for {name} is not a SHA-256 digest"
+            ));
+        }
+        if !is_library_name(name) {
+            return Err(format!(
+                "libraries checksum names '{name}', which is not a bare .dll file name"
+            ));
+        }
+        if libraries.iter().any(|l| l.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("libraries checksum lists {name} twice"));
+        }
+        libraries.push(LibraryChecksum {
+            name: name.to_owned(),
+            sha256: digest.to_ascii_lowercase(),
+        });
+    }
+    if libraries.is_empty() {
+        return Err("libraries checksum asset lists no libraries".to_owned());
+    }
+    Ok(libraries)
+}
+
+/// Download `libraries.sha256` and every DLL it lists into `stage_dir` (as `<stage_dir>/<name>`)
+/// and verify each one's SHA-256. All or nothing: on any failure `stage_dir` is removed, so no
+/// unverified library is left behind.
+pub async fn download_libraries(
+    http: &reqwest::Client,
+    release: &ReleaseInfo,
+    stage_dir: &Path,
+) -> Result<Vec<LibraryChecksum>, UpdateError> {
+    let result = stage_libraries(http, release, stage_dir).await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(stage_dir);
+    }
+    result
+}
+
+async fn stage_libraries(
+    http: &reqwest::Client,
+    release: &ReleaseInfo,
+    stage_dir: &Path,
+) -> Result<Vec<LibraryChecksum>, UpdateError> {
+    let listing_file = stage_dir.join(LIBRARIES_ASSET_NAME);
+    download_to_file(http, &release.libraries.url, &listing_file).await?;
+    let body = std::fs::read_to_string(&listing_file)
+        .map_err(|error| UpdateError::Io(error.to_string()))?;
+    std::fs::remove_file(&listing_file).map_err(|error| UpdateError::Io(error.to_string()))?;
+    let libraries = parse_libraries_body(&body).map_err(UpdateError::Parse)?;
+    for library in &libraries {
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == library.name)
+            .ok_or_else(|| {
+                UpdateError::Parse(format!(
+                    "release lists library '{}' but has no such asset",
+                    library.name
+                ))
+            })?;
+        let staged = stage_dir.join(&library.name);
+        download_to_file(http, &asset.url, &staged).await?;
+        let actual = sha256_of(&staged).await?;
+        if actual != library.sha256 {
+            return Err(UpdateError::Verify(format!(
+                "downloaded {}'s SHA-256 ({actual}) does not match libraries.sha256 ({})",
+                library.name, library.sha256
+            )));
+        }
+    }
+    Ok(libraries)
+}
+
 /// Download the release's executable and checksum assets into `stage_dir`,
 /// verify the executable's SHA-256 against the checksum asset, and return the
 /// path to the verified staged executable. Never touches the running
@@ -273,11 +395,7 @@ pub async fn download_and_verify(
             ));
         }
     };
-    let staged_exe_for_hash = staged_exe.clone();
-    let actual = tokio::task::spawn_blocking(move || sha256_file(&staged_exe_for_hash))
-        .await
-        .map_err(|error| UpdateError::Io(error.to_string()))?
-        .map_err(|error| UpdateError::Io(error.to_string()))?;
+    let actual = sha256_of(&staged_exe).await?;
     if !actual.eq_ignore_ascii_case(&expected) {
         let _ = std::fs::remove_file(&staged_exe);
         return Err(UpdateError::Verify(format!(
@@ -379,7 +497,8 @@ mod pure_tests {
         format!(
             r#"{{"tag_name":"{tag}","assets":[
                 {{"name":"{EXE_ASSET_NAME}","browser_download_url":"https://example.com/exe","size":123}},
-                {{"name":"{CHECKSUM_ASSET_NAME}","browser_download_url":"https://example.com/sha"}}
+                {{"name":"{CHECKSUM_ASSET_NAME}","browser_download_url":"https://example.com/sha"}},
+                {{"name":"{LIBRARIES_ASSET_NAME}","browser_download_url":"https://example.com/libs"}}
             ]}}"#
         )
     }
@@ -391,6 +510,53 @@ mod pure_tests {
         assert_eq!(release.exe.url, "https://example.com/exe");
         assert_eq!(release.exe.size, Some(123));
         assert_eq!(release.checksum.url, "https://example.com/sha");
+        assert_eq!(release.libraries.url, "https://example.com/libs");
+        assert_eq!(release.assets.len(), 3);
+    }
+
+    #[test]
+    fn parse_release_requires_libraries_asset() {
+        let body = format!(
+            r#"{{"tag_name":"v0.2.0","assets":[
+                {{"name":"{EXE_ASSET_NAME}","browser_download_url":"https://example.com/exe"}},
+                {{"name":"{CHECKSUM_ASSET_NAME}","browser_download_url":"https://example.com/sha"}}
+            ]}}"#
+        );
+        assert!(parse_release(&body)
+            .unwrap_err()
+            .contains(LIBRARIES_ASSET_NAME));
+    }
+
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn parse_libraries_body_reads_one_dll_per_line() {
+        let body = format!(
+            "{DIGEST_A} *ggml.dll\n\n{} *llama.dll\r\n",
+            DIGEST_B.to_uppercase()
+        );
+        let libraries = parse_libraries_body(&body).unwrap();
+        assert_eq!(libraries.len(), 2);
+        assert_eq!(libraries[0].name, "ggml.dll");
+        assert_eq!(libraries[0].sha256, DIGEST_A);
+        assert_eq!(libraries[1].name, "llama.dll");
+        assert_eq!(libraries[1].sha256, DIGEST_B);
+    }
+
+    #[test]
+    fn parse_libraries_body_rejects_unsafe_or_malformed_lines() {
+        for bad in [
+            String::new(),
+            format!("{DIGEST_A} *..\\evil.dll"),
+            format!("{DIGEST_A} *sub/evil.dll"),
+            format!("{DIGEST_A} *stt-server.exe"),
+            format!("{DIGEST_A} *ggml.dll\n{DIGEST_B} *GGML.DLL"),
+            "abc123 *ggml.dll".to_owned(),
+            DIGEST_A.to_owned(),
+        ] {
+            assert!(parse_libraries_body(&bad).is_err(), "accepted: {bad:?}");
+        }
     }
 
     #[test]
@@ -546,7 +712,8 @@ mod http_tests {
                 "tag_name": fixture.tag,
                 "assets": [
                     {"name": EXE_ASSET_NAME, "browser_download_url": fixture.exe_url, "size": fixture.exe_bytes.len()},
-                    {"name": CHECKSUM_ASSET_NAME, "browser_download_url": fixture.checksum_url}
+                    {"name": CHECKSUM_ASSET_NAME, "browser_download_url": fixture.checksum_url},
+                    {"name": LIBRARIES_ASSET_NAME, "browser_download_url": fixture.checksum_url}
                 ]
             }))
         }
@@ -629,6 +796,12 @@ mod http_tests {
                 url: format!("{base}/sha"),
                 size: None,
             },
+            libraries: ReleaseAsset {
+                name: LIBRARIES_ASSET_NAME.to_owned(),
+                url: format!("{base}/libs"),
+                size: None,
+            },
+            assets: Vec::new(),
         };
         let stage = temp_dir();
         let http = reqwest::Client::new();
@@ -653,6 +826,12 @@ mod http_tests {
                 url: format!("{base}/sha"),
                 size: None,
             },
+            libraries: ReleaseAsset {
+                name: LIBRARIES_ASSET_NAME.to_owned(),
+                url: format!("{base}/libs"),
+                size: None,
+            },
+            assets: Vec::new(),
         };
         let stage = temp_dir();
         let http = reqwest::Client::new();
@@ -668,5 +847,103 @@ mod http_tests {
             "staged (unverified) executable must not be left behind: {entries:?}"
         );
         let _ = std::fs::remove_dir_all(&stage);
+    }
+
+    /// Serves each `(path, body)` on one ephemeral local port; returns the base URL.
+    async fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let files: std::collections::HashMap<String, Vec<u8>> = files
+            .into_iter()
+            .map(|(path, body)| (path.to_owned(), body))
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .fallback(
+                |AxumState(files): AxumState<
+                    std::sync::Arc<std::collections::HashMap<String, Vec<u8>>>,
+                >,
+                 uri: axum::http::Uri| async move {
+                    files
+                        .get(uri.path())
+                        .cloned()
+                        .ok_or(axum::http::StatusCode::NOT_FOUND)
+                },
+            )
+            .with_state(std::sync::Arc::new(files));
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        base
+    }
+
+    /// A release whose DLL assets and `libraries.sha256` live on `base`.
+    fn release_with_libraries(base: &str, names: &[&str]) -> ReleaseInfo {
+        let asset = |name: &str, path: &str| ReleaseAsset {
+            name: name.to_owned(),
+            url: format!("{base}/{path}"),
+            size: None,
+        };
+        ReleaseInfo {
+            version: "9.9.9".to_owned(),
+            exe: asset(EXE_ASSET_NAME, "exe"),
+            checksum: asset(CHECKSUM_ASSET_NAME, "sha"),
+            libraries: asset(LIBRARIES_ASSET_NAME, "libs"),
+            assets: names.iter().map(|name| asset(name, name)).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_libraries_stages_every_listed_dll_beside_each_other() {
+        let listing = format!(
+            "{} *ggml.dll\n{} *llama.dll\n",
+            hash_hex(b"ggml bytes"),
+            hash_hex(b"llama bytes")
+        );
+        let base = serve_files(vec![
+            ("/libs", listing.into_bytes()),
+            ("/ggml.dll", b"ggml bytes".to_vec()),
+            ("/llama.dll", b"llama bytes".to_vec()),
+        ])
+        .await;
+        let release = release_with_libraries(&base, &["ggml.dll", "llama.dll"]);
+        let stage = temp_dir();
+        let libraries = download_libraries(&reqwest::Client::new(), &release, &stage)
+            .await
+            .unwrap();
+        assert_eq!(libraries.len(), 2);
+        assert_eq!(
+            std::fs::read(stage.join("ggml.dll")).unwrap(),
+            b"ggml bytes"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("llama.dll")).unwrap(),
+            b"llama bytes"
+        );
+        std::fs::remove_dir_all(&stage).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_libraries_refuses_a_checksum_mismatch_and_leaves_nothing() {
+        let listing = format!(
+            "{} *ggml.dll\n{} *llama.dll\n",
+            hash_hex(b"ggml bytes"),
+            hash_hex(b"llama bytes")
+        );
+        let base = serve_files(vec![
+            ("/libs", listing.into_bytes()),
+            ("/ggml.dll", b"ggml bytes".to_vec()),
+            ("/llama.dll", b"tampered".to_vec()),
+        ])
+        .await;
+        let release = release_with_libraries(&base, &["ggml.dll", "llama.dll"]);
+        let stage = temp_dir();
+        let error = download_libraries(&reqwest::Client::new(), &release, &stage)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UpdateError::Verify(_)));
+        assert!(
+            !stage.exists(),
+            "no staged library may survive a failed download"
+        );
     }
 }

@@ -96,6 +96,7 @@ fn journal_for(fixture: &Fixture, port: u16, phase: Phase) -> Journal {
         network_mode: "local".into(),
         old_sha256: hash.clone(),
         new_sha256: hash,
+        libraries: Vec::new(),
         database_existed: false,
         database_sha256: None,
         ready_timeout_seconds: 8,

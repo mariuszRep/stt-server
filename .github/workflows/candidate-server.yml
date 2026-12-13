@@ -1,7 +1,8 @@
 name: Server Candidate
 
 # Builds the one Windows executable that release.yml later promotes and stores
-# it, with its checksum and provenance manifest, in a private draft Release
+# it, with its checksum, provenance manifest and the DLLs that must sit beside it
+# (each its own asset, listed with checksums in libraries.sha256), in a private draft Release
 # named candidate-<sha>. That candidate is what a human acceptance-tests before
 # tagging. workflow_dispatch-only, deliberately: merging never builds anything.
 # Run it with `npm run vt -- server uat` from whisper-vibes/, or use
@@ -52,6 +53,12 @@ jobs:
           mkdir -p dist
           cp target/release/stt-server.exe dist/stt-server.exe
           (cd dist && sha256sum stt-server.exe | sed 's/  / */' > stt-server.exe.sha256 && cat stt-server.exe.sha256)
+          # The DLLs the exe needs beside it: llama.cpp's (placed by the build) and the Visual C++ runtime's.
+          llama="ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll llama.dll llama-common.dll mtmd.dll"
+          runtime="MSVCP140.dll VCRUNTIME140.dll VCRUNTIME140_1.dll"
+          for f in $llama; do cp "target/release/$f" dist/; done
+          for f in $runtime; do cp "$SYSTEMROOT/System32/$f" dist/; done
+          (cd dist && for f in $llama $runtime; do sha256sum "$f" | sed 's/  / */'; done > libraries.sha256 && cat libraries.sha256)
           printf '{"commit":"%s","run_id":"%s","run_url":"%s","builder":"%s","built_at":"%s"}\n' \
             "$(git rev-parse HEAD)" "${{ github.run_id }}" "${RUN_URL}" \
             "${{ github.workflow }}/${{ github.job }}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

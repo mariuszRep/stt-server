@@ -41,12 +41,15 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
-          for f in stt-server.exe stt-server.exe.sha256 manifest.json; do
+          for f in stt-server.exe stt-server.exe.sha256 manifest.json libraries.sha256 \
+            ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll llama.dll llama-common.dll mtmd.dll \
+            MSVCP140.dll VCRUNTIME140.dll VCRUNTIME140_1.dll; do
             [ -f "$f" ] || { echo "::error::candidate lacks $f"; exit 1; }
           done
           commit=$(sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' manifest.json)
           [ "$commit" = "${{ inputs.sha }}" ] || { echo "::error::manifest commit $commit != ${{ inputs.sha }}"; exit 1; }
           sha256sum -c stt-server.exe.sha256
+          sha256sum -c libraries.sha256
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -62,7 +65,7 @@ jobs:
             --title "${{ inputs.tag }}" \
             --generate-notes \
             --verify-tag \
-            artifacts/stt-server.exe artifacts/stt-server.exe.sha256 artifacts/manifest.json
+            artifacts/*
 
       - name: Remove promoted private candidate
         env:
