@@ -2108,6 +2108,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/models/manage/{id}/download", post(install_model))
         .route("/models/manage/{id}/verify", post(verify_model))
         .route(
+            "/models/manage/{id}/load",
+            post(crate::chat_api::load_model),
+        )
+        .route(
+            "/models/manage/{id}/unload",
+            post(crate::chat_api::unload_one),
+        )
+        .route(
             "/models/manage/import",
             post(import_model).layer(DefaultBodyLimit::max(3 * 1024 * 1024 * 1024usize)),
         )
@@ -4154,6 +4162,34 @@ mod router_tests {
         let response = router(app.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(selected_id(&app).unwrap(), None);
+        drop(app);
+        std::fs::remove_dir_all(path.canonicalize().unwrap()).unwrap();
+    }
+
+    /// `POST /models/manage/{id}/load` refuses a model that is not installed, and
+    /// `POST /models/manage/{id}/unload` of a model that is not loaded changes nothing.
+    #[tokio::test]
+    async fn loading_a_missing_model_is_refused_and_unloading_one_not_loaded_changes_nothing() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let path = parent.join(format!("stt-server-test-{}", Uuid::new_v4()));
+        let app = open_app_at(path.clone()).unwrap();
+        let token = app.token.clone();
+
+        let request = build_request("POST", "/models/manage/no-such-model/load", None, &token);
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert!(response.status().is_client_error(), "{}", response.status());
+
+        let request = build_request("POST", "/models/manage/no-such-model/unload", None, &token);
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({"model": "no-such-model", "unloaded": false, "loaded": false})
+        );
         drop(app);
         std::fs::remove_dir_all(path.canonicalize().unwrap()).unwrap();
     }
