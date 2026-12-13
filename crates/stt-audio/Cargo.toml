@@ -1,0 +1,11 @@
+[package]
+name = "stt-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Audio code shared by STT Server and Stanzo: Silero VAD v5 in plain Rust."
+
+[dependencies]
+
+[dev-dependencies]
+sha2 = "=0.10.9"

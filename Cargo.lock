@@ -1552,6 +1552,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
 
 [[package]]
+name = "stt-audio"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "stt-server"
 version = "0.3.7"
 dependencies = [
@@ -1569,6 +1576,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stt-audio",
  "tokio",
  "tokio-tungstenite",
  "tower",

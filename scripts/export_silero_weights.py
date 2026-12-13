@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """Export the Silero VAD v5 16 kHz weights to a raw little-endian f32 blob.
 
-Run once, offline; the blob is committed as assets/silero_v5_16k.f32 and embedded by
+Run once, offline; the blob is committed as crates/stt-audio/assets/silero_v5_16k.f32 and embedded by
 src/vad.rs. Not part of the build. Needs `pip install onnx numpy`.
 
-    python scripts/export_silero_weights.py <silero_vad.onnx> [assets/silero_v5_16k.f32]
+    python scripts/export_silero_weights.py <silero_vad.onnx> [crates/stt-audio/assets/silero_v5_16k.f32]
 
 The source model is the MIT-licensed silero_vad.onnx (snakers4/silero-vad; the copy shipped in
 the voice_activity_detector crate works). It holds an 8 kHz and a 16 kHz branch behind an `If`
@@ -50,7 +50,7 @@ def sixteen_khz_branch(model):
 
 def main():
     source = sys.argv[1]
-    target = sys.argv[2] if len(sys.argv) > 2 else "assets/silero_v5_16k.f32"
+    target = sys.argv[2] if len(sys.argv) > 2 else "crates/stt-audio/assets/silero_v5_16k.f32"
     branch = sixteen_khz_branch(onnx.load(source))
     found = {}
     for node in branch.node:

@@ -2,7 +2,7 @@
 
 ## Silero VAD (https://github.com/snakers4/silero-vad)
 
-`assets/silero_v5_16k.f32` holds the 16 kHz weights of Silero VAD v5, exported once with
+`crates/stt-audio/assets/silero_v5_16k.f32` holds the 16 kHz weights of Silero VAD v5, exported once with
 `scripts/export_silero_weights.py` from `silero_vad.onnx` (the copy shipped in the
 `voice_activity_detector` 0.2.1 crate). `src/vad.rs` re-implements the model's forward pass and
 the `get_speech_timestamps` segmentation rules of the same project in Rust. SHA-256 of the blob:
