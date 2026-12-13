@@ -4190,6 +4190,17 @@ mod router_tests {
             body,
             json!({"model": "no-such-model", "unloaded": false, "loaded": false})
         );
+
+        // A running request holds the queue; unloading a model it does not use still answers.
+        let busy = app.inference.acquire_unbounded().await.unwrap();
+        let request = build_request("POST", "/models/manage/no-such-model/unload", None, &token);
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), router(app.clone()).oneshot(request))
+                .await
+                .expect("unload waited for the queue")
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(busy);
         drop(app);
         std::fs::remove_dir_all(path.canonicalize().unwrap()).unwrap();
     }
