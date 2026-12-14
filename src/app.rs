@@ -47,6 +47,9 @@ pub struct App {
     /// One language-model load at a time. Loading runs beside the inference queue, not in it, so a
     /// model being loaded never holds up speech; a request already running keeps its own handle.
     pub language_loading: tokio::sync::Mutex<()>,
+    /// Which loaded models stay and for how long (keep_alive, idle unload, eviction), and the
+    /// loads in flight; see `crate::residency`.
+    pub residency: crate::residency::Residency,
     /// Live (loaded-model) capability view cached per model id, the moment it
     /// is loaded -- by the startup reload below, by `select_model` (setting
     /// the default), or by an on-demand per-request swap in
@@ -143,6 +146,10 @@ pub struct RuntimeLimits {
     pub queue_max_waiting: Option<usize>,
     pub queue_wait_timeout_ms: Option<u64>,
     pub inference_timeout_ms: Option<u64>,
+    /// The default `keep_alive` in milliseconds (negative: forever); `None` is five minutes. See
+    /// `crate::residency`.
+    #[serde(default)]
+    pub keep_alive_ms: Option<i64>,
 }
 
 pub fn is_service_mode() -> bool {
@@ -760,6 +767,7 @@ pub fn open_app_at_full(
         inference_timeout_ms: cli_overrides
             .inference_timeout_ms
             .or(stored_limits.inference_timeout_ms),
+        keep_alive_ms: cli_overrides.keep_alive_ms.or(stored_limits.keep_alive_ms),
     };
     let (stored_host, stored_port) = crate::store::read_bind_settings(&db)?;
     let network_custom = bind_overrides.host.is_some() || stored_host.is_some();
@@ -859,6 +867,7 @@ pub fn open_app_at_full(
         user_token,
         inference: InferenceQueue::new(),
         language_loading: tokio::sync::Mutex::new(()),
+        residency: crate::residency::Residency::new(),
         vad_slots: tokio::sync::Semaphore::new(2),
         speaker_slots: tokio::sync::Semaphore::new(2),
         diarize_slots: tokio::sync::Semaphore::new(1),

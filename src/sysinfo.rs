@@ -217,6 +217,11 @@ fn gpu_info() -> GpuInfo {
     }
 }
 
+/// RAM free for a new model right now, when the platform reports it.
+pub fn available_memory_bytes() -> Option<u64> {
+    platform::probe_hardware().2.available_bytes
+}
+
 /// Collect a full snapshot for the current process/machine.
 pub fn probe() -> SystemSnapshot {
     let (os, cpu, memory, rss_bytes) = platform::probe_hardware();

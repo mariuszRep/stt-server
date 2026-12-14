@@ -27,6 +27,7 @@ pub mod operations;
 pub mod queue;
 pub mod realtime;
 pub mod registry;
+pub mod residency;
 pub mod run_plan;
 pub mod selfupdate;
 #[cfg(windows)]

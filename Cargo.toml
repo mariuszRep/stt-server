@@ -58,6 +58,8 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [dev-dependencies]
+# The same tokio with its paused clock, for the keep-alive tests (crate::residency).
+tokio = { version = "=1.53.1", features = ["full", "test-util"] }
 tower = { version = "=0.5.3", features = ["util"] }
 tokio-tungstenite = { version = "=0.29.0", features = ["connect"] }
 

@@ -15,6 +15,8 @@
 //!   `ModelState` shapes (camelCase, nested `local`, `editorial`), built from those same rows, so
 //!   the two views cannot disagree.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use crate::catalog::{CatalogInfo, ModelRole};
@@ -172,15 +174,23 @@ fn entry_of(row: &Value) -> Value {
     entry
 }
 
-/// What a `/models/manage` row says about the model now: the `ModelState` of its entry.
-fn state_of(row: &Value, loaded_id: Option<&str>) -> Value {
+/// What a `/models/manage` row says about the model now: the `ModelState` of its entry. `resident`
+/// is `residency::snapshot`: the loaded and loading models by id, with their expiry.
+fn state_of(row: &Value, resident: &HashMap<String, Value>) -> Value {
+    let now = row["id"].as_str().and_then(|id| resident.get(id));
     let mut state = json!({
         "ref": row["ref"],
         "installed": row["downloaded"],
-        "loaded": loaded_id.is_some() && loaded_id == row["id"].as_str(),
+        "loaded": now.is_some_and(|view| view["loaded"] == true),
         "default": row["default"],
         "installedQuant": row["installed_quant"],
     });
+    if let Some(view) = now {
+        state["loading"] = json!(view["state"] == "loading");
+        state["pinned"] = view["pinned"].clone();
+        state["expiresAt"] = view["expires_at"].clone();
+        state["keepAlive"] = view["keep_alive"].clone();
+    }
     copy(&mut state, "needsVerification", row, "needs_verification");
     state
 }
@@ -306,7 +316,7 @@ fn builtins() -> [Builtin; 2] {
 
 /// The `GET /v1/registry` body: every model this server serves as a `ModelEntry` with its
 /// `ModelState`, from the `/models/manage` rows (speech) and the compiled-in models.
-pub fn document(rows: &[Value], loaded_id: Option<&str>, catalog: &CatalogInfo) -> Value {
+pub fn document(rows: &[Value], resident: &HashMap<String, Value>, catalog: &CatalogInfo) -> Value {
     let builtins = builtins();
     let entries: Vec<Value> = rows
         .iter()
@@ -315,7 +325,7 @@ pub fn document(rows: &[Value], loaded_id: Option<&str>, catalog: &CatalogInfo) 
         .collect();
     let states: Vec<Value> = rows
         .iter()
-        .map(|row| state_of(row, loaded_id))
+        .map(|row| state_of(row, resident))
         .chain(builtins.iter().map(Builtin::state))
         .collect();
     let mut body = json!({
@@ -401,7 +411,7 @@ mod tests {
 
     #[test]
     fn builtin_entries_are_the_two_compiled_in_models() {
-        let document = document(&[], None, &info());
+        let document = document(&[], &HashMap::new(), &info());
         let entries = document["data"].as_array().unwrap();
         let refs: Vec<_> = entries.iter().map(|e| e["ref"].as_str().unwrap()).collect();
         assert_eq!(
@@ -480,14 +490,22 @@ mod tests {
             entry["editorial"],
             json!({"recommended": false, "recommendedRank": 9, "speedScore": 70, "source": "handy"})
         );
+        let resident = HashMap::from([(
+            "m".to_owned(),
+            json!({"loaded": true, "state": "loaded", "pinned": false,
+                   "expires_at": "2026-12-14T10:05:00Z", "keep_alive": "300s"}),
+        )]);
         assert_eq!(
-            state_of(&row, Some("m")),
+            state_of(&row, &resident),
             json!({
                 "ref": "speech/stt-server/m", "installed": true, "loaded": true, "default": false,
-                "installedQuant": "Q4_K_M", "needsVerification": true,
+                "installedQuant": "Q4_K_M", "needsVerification": true, "loading": false,
+                "pinned": false, "expiresAt": "2026-12-14T10:05:00Z", "keepAlive": "300s",
             })
         );
-        assert_eq!(state_of(&row, Some("other"))["loaded"], false);
+        let other = HashMap::from([("other".to_owned(), json!({"loaded": true}))]);
+        assert_eq!(state_of(&row, &other)["loaded"], false);
+        assert!(state_of(&row, &other).get("expiresAt").is_none());
     }
 
     #[test]
@@ -517,7 +535,7 @@ mod tests {
 
     #[test]
     fn the_document_reports_the_catalog_it_was_built_from() {
-        let document = document(&[], None, &info());
+        let document = document(&[], &HashMap::new(), &info());
         assert_eq!(document["schema_version"], 1);
         assert_eq!(document["catalog_version"], 2);
         assert_eq!(document["generated_at"], "2026-08-17T11:27:14+00:00");

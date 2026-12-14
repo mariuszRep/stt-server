@@ -30,6 +30,8 @@ const HONOURED: &[&str] = &[
     "frequency_penalty",
     "chat_template_kwargs",
     "user",
+    // Read by the route, not the generation: how long the model stays loaded (crate::residency).
+    "keep_alive",
 ];
 
 const ROLES: &[&str] = &["system", "developer", "user", "assistant", "tool"];
