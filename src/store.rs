@@ -285,6 +285,8 @@ pub fn cors_allowed_origins(app: &App) -> ApiResult<Vec<String>> {
 pub const SETTING_QUEUE_MAX_WAITING: &str = "queue_max_waiting";
 pub const SETTING_QUEUE_WAIT_TIMEOUT_MS: &str = "queue_wait_timeout_ms";
 pub const SETTING_INFERENCE_TIMEOUT_MS: &str = "inference_timeout_ms";
+/// The default keep-alive in milliseconds, negative meaning forever (see `crate::residency`).
+pub const SETTING_KEEP_ALIVE_MS: &str = "keep_alive_ms";
 
 fn read_setting_u64(db: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
     let raw: Option<String> = db
@@ -305,6 +307,14 @@ pub fn read_runtime_limits(db: &Connection) -> rusqlite::Result<RuntimeLimits> {
             .map(|value| value as usize),
         queue_wait_timeout_ms: read_setting_u64(db, SETTING_QUEUE_WAIT_TIMEOUT_MS)?,
         inference_timeout_ms: read_setting_u64(db, SETTING_INFERENCE_TIMEOUT_MS)?,
+        keep_alive_ms: db
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                params![SETTING_KEEP_ALIVE_MS],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| value.parse::<i64>().ok()),
     })
 }
 

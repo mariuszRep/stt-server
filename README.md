@@ -182,7 +182,7 @@ All three are visible on `GET /v1/local/config` and settable via `PATCH /v1/loca
 They apply **live**: the server keeps an in-memory copy (`App::limits`, a `std::sync::RwLock`,
 read at request time), so a `PATCH` takes effect on the very next request with no restart. The
 `run`/`start`/`restart` commands (see "CLI" below; not `service`/`autostart`) also accept
-`--queue-max-waiting <n>`, `--queue-wait-timeout-ms <n>`, and `--inference-timeout-ms <n>` flags,
+`--queue-max-waiting <n>`, `--queue-wait-timeout-ms <n>`, `--inference-timeout-ms <n>` and `--keep-alive <duration>` flags,
 which override the stored settings for that process only; an unrecognized flag or a non-positive
 value prints an error to stderr and exits with code 2.
 
@@ -218,6 +218,23 @@ a running inference to finish before unloading (and clears the saved default; `P
 elapses. When transcription's readiness check fails (`server_not_ready`), the error includes
 `error.details.operation_id` when an install/import/verify operation is currently queued or
 running.
+
+## Model residency: keep_alive and warm-up
+
+The dictation model (the default speech model) is pinned: always loaded, never let go. Every
+other model unloads after five minutes idle. Requests (`/v1/chat/completions` JSON field,
+transcription/translation multipart field) and the warm-up call can set Ollama's `keep_alive`:
+`"forever"` or `-1`, a duration such as `"5m"` or `"30m"`, a number of seconds, or `0` to unload
+now. The default is the `keep_alive` setting (`PATCH /v1/local/config`, live) or `--keep-alive`
+for one process.
+
+`POST /models/manage/{id}/load` (optional body `{"keep_alive": "30m"}`) answers at once, 202
+`state: "loading"`, and loads in the background, so a dictation is never held up; a request for
+that model meanwhile waits for the load. A language model and a speech model stay loaded side by
+side; before a load the server compares the model's estimated need with free memory and lets go
+of the least recently used model that is not pinned, refusing (409 `insufficient_memory`) only
+when the pinned model alone leaves too little. `GET /models/manage/loaded` lists what is loaded,
+with `expires_at`. Details: `docs/client-contract.md` section 4.6.
 
 ## Browser access (CORS)
 

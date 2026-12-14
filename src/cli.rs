@@ -55,6 +55,11 @@ FLAGS:
     --queue-max-waiting <n>
     --queue-wait-timeout-ms <n>
     --inference-timeout-ms <n>
+    --keep-alive <duration>        how long a model that is not the dictation
+                                   model stays loaded after its last use: 5m
+                                   (the default), 30m, 300 (seconds), forever
+                                   or -1, 0 (unload when done). Overrides the
+                                   stored keep_alive setting
     --cors-origin <origin>         allow a browser origin (e.g.
                                    http://localhost:3000) to call the API;
                                    repeatable. \"*\" is accepted only if given
@@ -115,6 +120,10 @@ impl RunFlags {
             (
                 "--inference-timeout-ms",
                 self.limits.inference_timeout_ms.map(|v| v.to_string()),
+            ),
+            (
+                "--keep-alive",
+                self.limits.keep_alive_ms.map(|v| format!("{v}ms")),
             ),
         ] {
             if let Some(value) = value {
@@ -329,6 +338,12 @@ pub fn parse_run_flags(args: &[String]) -> Result<RunFlags, CliError> {
             "--inference-timeout-ms" => {
                 let raw = next_value(&mut iter, flag)?;
                 flags.limits.inference_timeout_ms = Some(parse_positive_u64(flag, &raw)?);
+            }
+            "--keep-alive" => {
+                let raw = next_value(&mut iter, flag)?;
+                let keep_alive = crate::residency::KeepAlive::parse_text(&raw)
+                    .map_err(|reason| CliError::usage(format!("--keep-alive: {reason}")))?;
+                flags.limits.keep_alive_ms = Some(keep_alive.as_ms());
             }
             "--cors-origin" => {
                 let raw = next_value(&mut iter, flag)?;

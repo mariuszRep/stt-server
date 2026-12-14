@@ -60,6 +60,7 @@ pub async fn get_config(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiR
         "queue_max_waiting": limits.queue_max_waiting,
         "queue_wait_timeout_ms": limits.queue_wait_timeout_ms,
         "inference_timeout_ms": limits.inference_timeout_ms,
+        "keep_alive": crate::residency::default_keep_alive(&app).to_json(),
         "user_models_dir": user_models_dir,
     })))
 }
@@ -89,6 +90,10 @@ pub struct ConfigPatch {
     queue_wait_timeout_ms: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     inference_timeout_ms: Option<Option<i64>>,
+    /// The default keep-alive (`"5m"`, `300`, `"forever"`, `-1`, `0`); `null` restores five
+    /// minutes. Applied live.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    keep_alive: Option<Value>,
     /// The models folder (see "Drop-in models and refresh"): `ollama`, `default` or an absolute,
     /// existing directory, else 400 `invalid_user_models_dir`.
     user_models_dir: Option<String>,
@@ -173,6 +178,12 @@ pub async fn patch_config(
                 )
             })?,
         ),
+        None => None,
+    };
+    let keep_alive = match &patch.keep_alive {
+        Some(value) => Some(crate::residency::KeepAlive::parse(value).map_err(|reason| {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_keep_alive", reason)
+        })?),
         None => None,
     };
     let models_dir = patch
@@ -309,6 +320,26 @@ pub async fn patch_config(
             }
             response.insert(response_key.to_owned(), json!(value));
         }
+        if let Some(keep_alive) = keep_alive {
+            match keep_alive {
+                Some(keep_alive) => db.execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![crate::store::SETTING_KEEP_ALIVE_MS, keep_alive.as_ms().to_string()],
+                ),
+                None => db.execute(
+                    "DELETE FROM settings WHERE key=?1",
+                    params![crate::store::SETTING_KEEP_ALIVE_MS],
+                ),
+            }
+            .map_err(internal)?;
+        }
+    }
+    if let Some(keep_alive) = keep_alive {
+        app.limits.write().map_err(internal)?.keep_alive_ms = keep_alive.map(|k| k.as_ms());
+        response.insert(
+            "keep_alive".to_owned(),
+            crate::residency::default_keep_alive(&app).to_json(),
+        );
     }
     // Applied live (no restart needed): the queue and inference timeout read
     // `app.limits` at request time.
@@ -729,15 +760,10 @@ pub async fn registry_models(
 ) -> ApiResult<Json<Value>> {
     authorize(&headers, &app, AccessLevel::User)?;
     let rows = manage_rows(&app)?;
-    let loaded_id = app
-        .loaded
-        .lock()
-        .map_err(internal)?
-        .as_ref()
-        .map(|active| active.id.clone());
+    let resident = crate::residency::snapshot(&app);
     Ok(Json(registry::document(
         &rows,
-        loaded_id.as_deref(),
+        &resident,
         &app.catalog_info,
     )))
 }
@@ -919,7 +945,7 @@ pub async fn openai_model_by_id(
 }
 
 /// A language model serves chat completions only: the dictation routes refuse it.
-fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
+pub(crate) fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
     let role = match catalog_model(app, id) {
         Ok(model) => Some(model.role),
         Err(_) => installed_file(app, id)?.map(|file| file.custom_role()),
@@ -1210,6 +1236,7 @@ struct TranscriptionFields {
     timestamp_granularities: Vec<String>,
     target_language: Option<String>,
     priority: crate::queue::Priority,
+    keep_alive: Option<crate::residency::KeepAlive>,
 }
 
 fn invalid_multipart(error: impl std::fmt::Display) -> ApiError {
@@ -1247,6 +1274,7 @@ async fn parse_transcription_multipart(
     let mut timestamp_granularities: Vec<String> = Vec::new();
     let mut target_language: Option<String> = None;
     let mut priority_raw: Option<String> = None;
+    let mut keep_alive: Option<crate::residency::KeepAlive> = None;
 
     while let Some(field) = multipart.next_field().await.map_err(invalid_multipart)? {
         let name = field.name().unwrap_or("").to_owned();
@@ -1311,6 +1339,15 @@ async fn parse_transcription_multipart(
                 }
                 priority_raw = Some(field.text().await.map_err(invalid_multipart)?);
             }
+            "keep_alive" => {
+                if keep_alive.is_some() {
+                    return Err(duplicate_field("keep_alive"));
+                }
+                let raw = field.text().await.map_err(invalid_multipart)?;
+                keep_alive = Some(crate::residency::KeepAlive::parse_text(&raw).map_err(
+                    |reason| ApiError::new(StatusCode::BAD_REQUEST, "invalid_keep_alive", reason),
+                )?);
+            }
             other => {
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1372,6 +1409,7 @@ async fn parse_transcription_multipart(
         timestamp_granularities,
         target_language,
         priority,
+        keep_alive,
     })
 }
 
@@ -1516,6 +1554,7 @@ pub(crate) async fn bind_or_swap_model(
             let active = app.loaded.lock().map_err(internal)?;
             if let Some(loaded) = active.as_ref() {
                 if loaded.id == target {
+                    crate::residency::touch(app, target, crate::residency::Role::Speech, None);
                     return Ok((
                         loaded.model.clone(),
                         loaded.id.clone(),
@@ -1554,6 +1593,9 @@ pub(crate) async fn bind_or_swap_model(
         let installed = require_installed_verified(app, target)?;
         let path = installed.path.clone();
         let preference = backend_preference(app)?;
+        // Lets go of the least recently used model that is not pinned when memory is short, or
+        // refuses with the reason.
+        crate::residency::make_room(app, target, crate::residency::Role::Speech)?;
         let target_owned = target.to_owned();
         let load_result = tokio::task::spawn_blocking(move || load_engine(&path, &preference))
             .await
@@ -1627,6 +1669,14 @@ async fn transcribe_or_translate(
     // the only place a swap happens: never before a request has its turn,
     // never while another request is mid-run (the permit rules that out).
     let (model, active_id, backend, caps) = bind_or_swap_model(&app, &target, wait_timeout).await?;
+    // The model stays while this request runs; its keep-alive counts from the end. The dictation
+    // model is pinned and ignores it.
+    let _in_use = crate::residency::UseGuard::new(
+        &app,
+        &active_id,
+        crate::residency::Role::Speech,
+        fields.keep_alive,
+    );
 
     let parsed = ParsedRequest {
         language: fields.language,
@@ -2098,6 +2148,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/models/manage", get(local_models))
         .route("/models/manage/refresh", post(refresh_models))
         .route("/models/manage/unload", post(unload_model))
+        .route("/models/manage/loaded", get(crate::chat_api::loaded_models))
         .route("/models/manage/recommendations", get(recommendations))
         .route(
             "/models/manage/default",
@@ -2410,6 +2461,8 @@ pub async fn run_http_full(
     // tracked further -- there is nothing to cancel explicitly because it
     // only ever reads live state and writes `network_state`, both cheap and
     // safe to do right up until process exit.
+    // Unloads models whose keep_alive ran out; the dictation model is pinned and stays.
+    crate::residency::spawn_reaper(&app);
     // In the background, so a new model's check never delays the start.
     let ollama_app = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -5374,5 +5427,185 @@ mod port_fallback_tests {
         assert!(matches!(result, Err(ServeError::BindFailed(_))));
         assert!(crate::discovery::read_server_json(&data_dir).is_none());
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}
+
+/// Smart loading over HTTP: the load call, keep_alive and the default keep-alive setting (the
+/// keep-alive, expiry and eviction rules themselves are tested in `crate::residency`).
+#[cfg(test)]
+mod smart_loading_tests {
+    use super::*;
+    use crate::app::open_app_at;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    fn load_request(
+        method: &str,
+        path: &str,
+        body: Option<&'static str>,
+        token: &str,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"));
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        builder
+            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .unwrap()
+    }
+
+    async fn json_of(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The load call answers at once with `state: "loading"` and loads in the background; the
+    /// state endpoint shows the load; a chat request for the model joins it and reports its
+    /// failure (this file is not a GGUF, so llama.cpp is never opened); `keep_alive: 0` unloads.
+    #[tokio::test]
+    async fn the_load_call_answers_before_the_load_ends_and_keep_alive_zero_unloads() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let path = parent.join(format!("stt-server-test-{}", Uuid::new_v4()));
+        let app = open_app_at(path.clone()).unwrap();
+        let token = app.token.clone();
+        let file = path.join("not-a-model.gguf");
+        std::fs::write(&file, b"not a gguf file").unwrap();
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO installed(id,path,sha256,source) VALUES('llm-fake',?1,'x','ollama')",
+                params![file.to_string_lossy()],
+            )
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let request = load_request(
+            "POST",
+            "/models/manage/llm-fake/load",
+            Some(r#"{"keep_alive":"30m"}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = json_of(response).await;
+        assert_eq!(body["state"], "loading");
+        assert_eq!(body["kind"], "llm");
+        assert_eq!(body["keep_alive"], "1800s");
+
+        // A chat request waits for the load (or loads itself) and gets its failure, not a hang.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"llm-fake","messages":[{"role":"user","content":"hi"}],"keep_alive":"5m"}"#,
+            ))
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            router(app.clone()).oneshot(request),
+        )
+        .await
+        .expect("the chat request hung")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_of(response).await["error"]["code"],
+            "model_load_failed"
+        );
+
+        let request = load_request("GET", "/models/manage/loaded", None, &token);
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(body["default_keep_alive"], "300s");
+        assert!(body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["model"] != "llm-fake" || model["state"] == "loading"));
+
+        // keep_alive 0 unloads at once (nothing is loaded here, so nothing changes).
+        let request = load_request(
+            "POST",
+            "/models/manage/llm-fake/load",
+            Some(r#"{"keep_alive":0}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_of(response).await["state"], "unloaded");
+
+        // A bad keep_alive is refused.
+        let request = load_request(
+            "POST",
+            "/models/manage/llm-fake/load",
+            Some(r#"{"keep_alive":"soon"}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Let the background load finish before the folder goes.
+        for _ in 0..100 {
+            if app.residency.loading_role("llm-fake").is_none() && Arc::strong_count(&app) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(app);
+        std::fs::remove_dir_all(path.canonicalize().unwrap()).unwrap();
+    }
+
+    /// The default keep-alive is a live setting: PATCH sets it, GET shows it, null restores 5m.
+    #[tokio::test]
+    async fn the_default_keep_alive_is_a_live_setting() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let path = parent.join(format!("stt-server-test-{}", Uuid::new_v4()));
+        let app = open_app_at(path.clone()).unwrap();
+        let token = app.token.clone();
+        let request = load_request(
+            "PATCH",
+            "/v1/local/config",
+            Some(r#"{"keep_alive":"30m"}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_of(response).await["keep_alive"], "1800s");
+        assert_eq!(
+            crate::residency::default_keep_alive(&app),
+            crate::residency::KeepAlive::For(Duration::from_secs(1800))
+        );
+        let request = load_request("GET", "/v1/local/config", None, &token);
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(json_of(response).await["keep_alive"], "1800s");
+        let request = load_request(
+            "PATCH",
+            "/v1/local/config",
+            Some(r#"{"keep_alive":"later"}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let request = load_request(
+            "PATCH",
+            "/v1/local/config",
+            Some(r#"{"keep_alive":null}"#),
+            &token,
+        );
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(json_of(response).await["keep_alive"], "300s");
+        drop(app);
+        std::fs::remove_dir_all(path.canonicalize().unwrap()).unwrap();
     }
 }

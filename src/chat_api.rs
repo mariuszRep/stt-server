@@ -30,6 +30,9 @@ use crate::errors::{internal, ApiError, ApiResult, OpenAiFields};
 use crate::llama_chat::{ChatError, ChatHooks, ChatOutput, ChatRun, Flow};
 use crate::llama_engine::{LlamaEngine, LoadedLlama};
 use crate::queue::{InferencePermit, Priority};
+use crate::residency::{
+    self, wait_for_load, Join, KeepAlive, LoadTicket, Role, UseGuard, CANCELLED,
+};
 use crate::store::{backend_preference, installed_file};
 
 /// Chunks the generation may run ahead of a slow client.
@@ -123,18 +126,53 @@ fn not_a_language_model(id: &str) -> ApiError {
     )
 }
 
-/// Makes `id` the loaded language model, loading it unless it already is. The previous language
-/// model is freed first, so two never share memory. Called with the inference slot held, so
-/// nothing is generating.
-async fn bind_language_model(app: &App, id: &str) -> ApiResult<Arc<LoadedLlama>> {
-    if let Some(loaded) = ready_language_model(app, id)? {
-        return Ok(loaded);
+/// Makes `id` the loaded language model, loading it unless it already is, and returns its handle.
+/// A load of `id` already running (a load call's, another request's) is joined, not repeated. The
+/// previous language model is freed first, so two never share memory; models of other roles stay
+/// unless memory is short (`residency::make_room`). `None` only when `retry_cancelled` is false and
+/// an unload cancelled the load; a request retries instead.
+pub(crate) async fn bind_language_model(
+    app: &App,
+    id: &str,
+    retry_cancelled: bool,
+) -> ApiResult<Option<Arc<LoadedLlama>>> {
+    loop {
+        if let Some(loaded) = ready_language_model(app, id)? {
+            return Ok(Some(loaded));
+        }
+        match app.residency.begin_load(id, Role::Language) {
+            Join::Follower(outcome) => match wait_for_load(outcome).await {
+                Ok(()) => {}
+                Err(reason) if reason == CANCELLED => {
+                    if !retry_cancelled {
+                        return Ok(None);
+                    }
+                }
+                Err(reason) => return Err(load_failed(id, reason)),
+            },
+            Join::Leader(ticket) => match lead_language_load(app, id, &ticket).await {
+                Ok(Some(loaded)) => {
+                    ticket.finish(Ok(()));
+                    return Ok(Some(loaded));
+                }
+                Ok(None) => {
+                    ticket.finish(Err(CANCELLED.to_owned()));
+                    if !retry_cancelled {
+                        return Ok(None);
+                    }
+                }
+                Err(error) => {
+                    ticket.finish(Err(error.message.clone()));
+                    return Err(error);
+                }
+            },
+        }
     }
-    let _loading = app.language_loading.lock().await;
-    if let Some(loaded) = ready_language_model(app, id)? {
-        return Ok(loaded);
-    }
-    load_language_model(app, id).await
+}
+
+fn load_failed(id: &str, reason: String) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "model_load_failed", reason)
+        .with_details(json!({"model": id}))
 }
 
 fn ready_language_model(app: &App, id: &str) -> ApiResult<Option<Arc<LoadedLlama>>> {
@@ -147,20 +185,42 @@ fn ready_language_model(app: &App, id: &str) -> ApiResult<Option<Arc<LoadedLlama
         .and_then(|language| language.engine.loaded()))
 }
 
-async fn load_language_model(app: &App, id: &str) -> ApiResult<Arc<LoadedLlama>> {
+/// One language-model load at a time; `None` when an unload cancelled it.
+async fn lead_language_load(
+    app: &App,
+    id: &str,
+    ticket: &LoadTicket,
+) -> ApiResult<Option<Arc<LoadedLlama>>> {
+    let _loading = app.language_loading.lock().await;
+    if let Some(loaded) = ready_language_model(app, id)? {
+        return Ok(Some(loaded));
+    }
     let path = require_installed_verified(app, id)?.path;
     let preference = backend_preference(app)?;
-    *app.language.lock().map_err(internal)? = None;
+    residency::make_room(app, id, Role::Language)?;
+    let previous = app
+        .language
+        .lock()
+        .map_err(internal)?
+        .take()
+        .map(|loaded| loaded.id);
+    if let Some(previous) = previous {
+        app.residency.forget(&previous);
+    }
     let engine = tokio::task::spawn_blocking(move || {
+        if !is_gguf(&path) {
+            return Err("the model file is not a GGUF file".to_owned());
+        }
         let mut engine = LlamaEngine::default();
         engine.load(&path, &preference).map(|_| engine)
     })
     .await
     .map_err(internal)?
-    .map_err(|error| {
-        ApiError::new(StatusCode::CONFLICT, "model_load_failed", error)
-            .with_details(json!({"model": id}))
-    })?;
+    .map_err(|error| load_failed(id, error))?;
+    if ticket.cancelled() {
+        // Unloaded while it loaded: the engine is dropped here.
+        return Ok(None);
+    }
     let loaded = engine
         .loaded()
         .ok_or_else(|| internal("model did not load"))?;
@@ -168,7 +228,18 @@ async fn load_language_model(app: &App, id: &str) -> ApiResult<Arc<LoadedLlama>>
         id: id.to_owned(),
         engine,
     });
-    Ok(loaded)
+    residency::touch(app, id, Role::Language, None);
+    Ok(Some(loaded))
+}
+
+/// A file that does not start with the GGUF magic is refused before llama.cpp opens it.
+fn is_gguf(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"GGUF"
 }
 
 /// Sets a flag when dropped: a request whose client went away stops its generation.
@@ -326,9 +397,15 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
         )
     })?;
     let request = ChatRequest::parse(&body)?;
+    let keep_alive = keep_alive_field(&body)?;
     language_model(&app, &request.model)?;
     // Loaded before the request takes its place in the queue, so speech is not held up meanwhile.
-    let loaded = bind_language_model(&app, &request.model).await?;
+    let loaded = bind_language_model(&app, &request.model, true)
+        .await?
+        .ok_or_else(|| internal("the model was unloaded while it was loading"))?;
+    // Held until the generation ends: the model is not let go meanwhile, and its keep-alive
+    // counts from the end (`keep_alive: 0` unloads it then).
+    let in_use = UseGuard::new(&app, &request.model, Role::Language, keep_alive);
 
     let limits = *app.limits.read().map_err(internal)?;
     let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
@@ -357,6 +434,7 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
     let is_stream = request.stream;
     let model = request.model.clone();
     let worker = tokio::task::spawn_blocking(move || {
+        let _in_use = in_use;
         let began = Instant::now();
         let run = ChatRun {
             body: &request.engine_body,
@@ -418,65 +496,153 @@ async fn chat(app: Arc<App>, headers: HeaderMap, body: Bytes) -> ApiResult<Respo
         .map_err(internal)
 }
 
-/// `POST /models/manage/{id}/load`: loads a model now, so the request that needs it does not wait for it. The application decides when (a
-/// workflow that starts loads the models its steps use) and lets it go with `POST /models/manage/{id}/unload`. A language model and a speech
-/// model stay loaded side by side; loading another language model replaces the one that was loaded, as a chat request naming it would.
-/// Like a request, it waits its turn in the inference queue, so it never interrupts one that runs. Loading is using the model: a user's token
-/// is enough.
+/// The `keep_alive` of a JSON body, as Ollama reads it; 400 `invalid_keep_alive` when unusable.
+fn keep_alive_field(body: &Value) -> ApiResult<Option<KeepAlive>> {
+    KeepAlive::parse(body.get("keep_alive").unwrap_or(&Value::Null)).map_err(|reason| {
+        ApiError::openai(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_keep_alive",
+            Some("keep_alive"),
+            reason,
+        )
+    })
+}
+
+/// `POST /models/manage/{id}/load`: warms a model up so the request that needs it does not wait for it. The application decides when (a
+/// workflow that starts loads the models its steps use) and for how long, with an optional JSON body `{"keep_alive": ...}` (Ollama's values:
+/// `"5m"`, `"30m"`, a number of seconds, `"forever"` or `-1`; `0` unloads now). It answers at once: 200 `state: "loaded"` when the model is
+/// already loaded (its keep-alive is renewed), else 202 `state: "loading"` while it loads in the background; a request for it meanwhile waits
+/// for that load. A language model loads beside the inference queue, so dictation keeps running; a speech model shares the engine with
+/// transcription and takes its turn. One model per role stays loaded; when memory is short the least recently used model that is not the
+/// dictation model is let go. Loading is using the model: a user's token is enough.
 pub async fn load_model(
     State(app): State<Arc<App>>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-) -> ApiResult<axum::Json<Value>> {
+    body: Bytes,
+) -> ApiResult<(StatusCode, axum::Json<Value>)> {
     authorize(&headers, &app, AccessLevel::User)?;
-    let language = language_model(&app, &id).is_ok();
-    let limits = *app.limits.read().map_err(internal)?;
-    let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
-    let started = Instant::now();
-    // A language model loads beside the inference queue, so speech keeps running meanwhile; a
-    // speech model shares its engine with transcription and still waits for its turn.
-    let kind = if language {
-        bind_language_model(&app, &id).await?;
-        "llm"
+    let keep_alive = if body.iter().all(u8::is_ascii_whitespace) {
+        None
     } else {
-        let (_permit, _) = app
-            .inference
-            .acquire(Priority::Normal, limits.queue_max_waiting, wait_timeout)
-            .await
-            .map_err(queue_api_error)?;
-        crate::api::bind_or_swap_model(&app, &id, wait_timeout).await?;
-        "speech"
+        let body: Value = serde_json::from_slice(&body).map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("the request body is not valid JSON: {error}"),
+            )
+        })?;
+        keep_alive_field(&body)?
     };
-    Ok(axum::Json(json!({
-        "model": id,
-        "kind": kind,
-        "loaded": true,
-        "load_ms": started.elapsed().as_millis() as u64,
-    })))
-}
-
-/// `POST /models/manage/{id}/unload`: frees the model's memory if it is the loaded language or speech model (the speech model's saved default
-/// is kept: the next request that needs it loads it again). Unloading a model that is not loaded changes nothing. It waits for a request that
-/// runs to finish first.
-pub async fn unload_one(
-    State(app): State<Arc<App>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
-) -> ApiResult<axum::Json<Value>> {
-    authorize(&headers, &app, AccessLevel::User)?;
-    let limits = *app.limits.read().map_err(internal)?;
-    let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
-    let mut unloaded = false;
-    // A language model is dropped at once: a request still running on it keeps its own handle and
-    // the memory is freed when it ends. The speech model waits for a running request first.
-    {
-        let _loading = app.language_loading.lock().await;
-        let mut language = app.language.lock().map_err(internal)?;
-        if language.as_ref().is_some_and(|loaded| loaded.id == id) {
-            *language = None;
-            unloaded = true;
+    let role = if language_model(&app, &id).is_ok() {
+        Role::Language
+    } else {
+        // Checked now, so a model that cannot load is refused here rather than in the background.
+        crate::api::require_dictation_model(&app, &id)?;
+        require_installed_verified(&app, &id)?;
+        Role::Speech
+    };
+    if keep_alive.is_some_and(KeepAlive::unloads_now) {
+        let unloaded = unload(&app, &id).await?;
+        return Ok((
+            StatusCode::OK,
+            axum::Json(json!({
+                "model": id, "kind": role.as_str(), "state": "unloaded", "loaded": false,
+                "unloaded": unloaded,
+            })),
+        ));
+    }
+    let loaded = match role {
+        Role::Language => ready_language_model(&app, &id)?.is_some(),
+        Role::Speech => app
+            .loaded
+            .lock()
+            .map_err(internal)?
+            .as_ref()
+            .is_some_and(|loaded| loaded.id == id),
+    };
+    if loaded {
+        residency::touch(&app, &id, role, keep_alive);
+        let mut view = residency::snapshot(&app)
+            .remove(&id)
+            .unwrap_or_else(|| json!({"model": id, "state": "loaded", "loaded": true}));
+        view["kind"] = json!(role.as_str());
+        return Ok((StatusCode::OK, axum::Json(view)));
+    }
+    let background = app.clone();
+    let model = id.clone();
+    match role {
+        Role::Language => {
+            tokio::spawn(async move {
+                match bind_language_model(&background, &model, false).await {
+                    Ok(Some(_)) => residency::touch(&background, &model, role, keep_alive),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("loading {model} failed: {}", error.message),
+                }
+            });
+        }
+        Role::Speech => {
+            if let Join::Leader(ticket) = app.residency.begin_load(&id, Role::Speech) {
+                tokio::spawn(async move {
+                    let outcome = warm_speech(&background, &model, &ticket, keep_alive).await;
+                    if let Err(error) = &outcome {
+                        eprintln!("loading {model} failed: {error}");
+                    }
+                    ticket.finish(outcome);
+                });
+            }
         }
     }
+    Ok((
+        StatusCode::ACCEPTED,
+        axum::Json(json!({
+            "model": id,
+            "kind": role.as_str(),
+            "state": "loading",
+            "loaded": false,
+            "keep_alive": keep_alive.map(KeepAlive::to_json),
+        })),
+    ))
+}
+
+/// The background half of a speech model's load call: waits its turn in the inference queue (the
+/// speech engine is shared with transcription), then swaps the model in.
+async fn warm_speech(
+    app: &App,
+    id: &str,
+    ticket: &LoadTicket,
+    keep_alive: Option<KeepAlive>,
+) -> Result<(), String> {
+    let (_permit, _) = app
+        .inference
+        .acquire(Priority::Normal, None, None)
+        .await
+        .map_err(|error| queue_api_error(error).message)?;
+    if ticket.cancelled() {
+        return Err(CANCELLED.to_owned());
+    }
+    crate::api::bind_or_swap_model(app, id, None)
+        .await
+        .map_err(|error| error.message)?;
+    if ticket.cancelled() {
+        let _ = residency::drop_speech(app, id);
+        return Err(CANCELLED.to_owned());
+    }
+    residency::touch(app, id, Role::Speech, keep_alive);
+    Ok(())
+}
+
+/// Frees `id` if it is loaded, and cancels a load of it in flight. True if either happened.
+async fn unload(app: &App, id: &str) -> ApiResult<bool> {
+    let limits = *app.limits.read().map_err(internal)?;
+    let wait_timeout = limits.queue_wait_timeout_ms.map(Duration::from_millis);
+    // A load in flight drops its model the moment it ends.
+    let mut unloaded = app.residency.cancel_load(id);
+    // A language model is dropped at once: a request still running on it keeps its own handle and
+    // the memory is freed when it ends.
+    unloaded |= residency::drop_language(app, id)?;
+    // The speech model waits for a running request first.
     let speech_loaded = app
         .loaded
         .lock()
@@ -489,13 +655,38 @@ pub async fn unload_one(
             .acquire(Priority::Normal, None, wait_timeout)
             .await
             .map_err(queue_api_error)?;
-        let mut speech = app.loaded.lock().map_err(internal)?;
-        if speech.as_ref().is_some_and(|loaded| loaded.id == id) {
-            *speech = None;
-            unloaded = true;
-        }
+        unloaded |= residency::drop_speech(app, id)?;
     }
+    Ok(unloaded)
+}
+
+/// `POST /models/manage/{id}/unload`: frees the model's memory if it is the loaded language or speech model, and cancels a load of it still
+/// running (the speech model's saved default is kept: the next request that needs it loads it again). Unloading a model that is not loaded
+/// changes nothing. It waits for a request that runs on the speech model to finish first.
+pub async fn unload_one(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    authorize(&headers, &app, AccessLevel::User)?;
+    let unloaded = unload(&app, &id).await?;
     Ok(axum::Json(
         json!({"model": id, "unloaded": unloaded, "loaded": false}),
     ))
+}
+
+/// `GET /models/manage/loaded`: the models loaded or loading now, with their role, whether they are
+/// pinned, their keep-alive and when they expire (Ollama's `/api/ps`).
+pub async fn loaded_models(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    authorize(&headers, &app, AccessLevel::User)?;
+    let mut models: Vec<Value> = residency::snapshot(&app).into_values().collect();
+    models.sort_by(|a, b| a["kind"].as_str().cmp(&b["kind"].as_str()));
+    Ok(axum::Json(json!({
+        "object": "list",
+        "data": models,
+        "default_keep_alive": residency::default_keep_alive(&app).to_json(),
+    })))
 }

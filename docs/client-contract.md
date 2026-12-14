@@ -753,6 +753,57 @@ knows no other provider's models. All of it is additive; no existing field chang
   (`arch`, ...) left out. `/models/manage` and `/v1/models` keep the shapes of section 4.1.
 - `access` is `"free"` on every entry (a local model); plan tiers are an application matter.
 
+### 4.6 Model residency: `keep_alive`, idle unload, warm-up (`crate::residency`)
+
+The shape follows Ollama's scheduler (`keep_alive`, `OLLAMA_KEEP_ALIVE`, `/api/ps`).
+
+- **The dictation model is pinned.** The default speech model (section 4) is always loaded: it is
+  never unloaded for being idle and never let go to make room. `keep_alive` does not apply to it.
+  If a request swaps another speech model into the speech slot, that model is not pinned; once it
+  idles out the dictation model is loaded back.
+- **Every other model unloads after it has been idle for its `keep_alive`**: five minutes by
+  default. The default is the `keep_alive` setting (`GET`/`PATCH /v1/local/config`, live, `null`
+  restores five minutes; CLI `--keep-alive <duration>` for one process). A model a request is
+  using is never unloaded; its keep-alive counts from the end of the request.
+- **`keep_alive` values** (Ollama's): `"forever"` or any negative number/duration (`-1`, `"-1m"`)
+  keeps the model loaded; a duration (`"5m"`, `"30m"`, `"1h30m"`, `"300ms"`) or a number of
+  seconds (`300`, `"300"`) keeps it that long after its last use; `0` / `"0"` unloads it as soon
+  as it is free. An unusable value is `400 invalid_keep_alive`. Accepted on
+  `POST /v1/chat/completions` (JSON field), on `/v1/audio/transcriptions` and
+  `/v1/audio/translations` (multipart field), and on the warm-up call. A request without
+  `keep_alive` keeps the keep-alive the model already has (the warm-up's, or an earlier
+  request's); a model loaded without one gets the default. So the application that warms a model
+  up decides how long it stays warm.
+- **Warm-up: `POST /models/manage/{id}/load`** (user token; optional JSON body
+  `{"keep_alive": ...}`) answers at once: `200 {"state": "loaded", ...}` when the model is already
+  loaded (its keep-alive is renewed), else `202 {"model", "kind": "llm" | "speech", "state":
+  "loading", "loaded": false, "keep_alive"}` while it loads in the background. A request for the
+  model meanwhile **waits for that load** rather than failing or loading a second copy. A language
+  model loads beside the inference queue, so dictation is never held up by it; a speech model
+  shares the engine with transcription and takes its turn in the queue. `keep_alive: 0` unloads now
+  (`200 {"state": "unloaded", "unloaded": bool}`). A model that cannot load at all (not installed,
+  needs verification) is refused before anything starts; a load that fails in the background is
+  logged and the next request for the model reports `409 model_load_failed`.
+- **`POST /models/manage/{id}/unload`** frees the model at once and cancels a load of it still
+  running (the loaded model is dropped the moment that load ends). A request still running on a
+  language model keeps its own handle; the speech model waits for a running transcription.
+- **Several roles side by side, within memory.** One model per role (speech, language) stays
+  loaded. Before a load the server estimates the model's need (file size plus a context
+  allowance: half the file again, at least 512 MiB, for a language model; a quarter, at least
+  128 MiB, for a speech model) against free memory (the graphics device's free memory when it
+  reports one and the backend is not `cpu`, else available RAM). The model already loaded for the
+  same role is replaced, so its memory counts as free. When that is not enough, the least
+  recently used model that is not pinned and not in use is unloaded; only when pinned models alone
+  leave too little is the load refused: `409 insufficient_memory` with `details: {"model",
+  "needed_bytes", "free_bytes", "pinned"}` and the reason in `message`. The server never loads a
+  model nobody asked for.
+- **State.** `GET /models/manage/loaded` (user token) lists the loaded and loading models:
+  `{"object": "list", "default_keep_alive": "300s", "data": [{"model", "kind", "state": "loaded" |
+  "loading", "loaded", "pinned", "keep_alive" ("forever" or "<n>s"), "expires_at" (RFC 3339 UTC, `null`
+  when pinned or forever), "size_bytes" (the estimate), "in_use"}]}`. The registry's states
+  (section 4.5) carry the same facts for a loaded or loading model: `loaded`, `loading`, `pinned`,
+  `expiresAt`, `keepAlive`.
+
 ## 5. Transcription / translation requests
 
 `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`, both
@@ -1202,8 +1253,9 @@ in the OpenAI shape, modelled on llama.cpp's `llama-server`. User token. The bod
   gets `400 model_not_language`, an id that is no model at all `404 model_not_found`, a catalog model that is not installed `404 model_not_installed`, one that needs verification `409 needs_verification` (section 4.3). The catalog
   ships one, `qwen3-0.6b` (Qwen3 0.6B, Q8_0, about 640 MB), installed like any other model
   (`POST /models/manage/{id}/install`). The model loads on the **first request** that names it
-  and **stays loaded** until a request names a *different* language model, which replaces it (one
-  language model at a time; the speech model slot is separate). Dictation routes refuse a
+  (or on a warm-up, section 4.6) and stays loaded until it has been idle for its `keep_alive`
+  (five minutes by default) or a request names a *different* language model, which replaces it
+  (one language model at a time; the speech model slot is separate). Dictation routes refuse a
   language model (`400 model_not_speech`); `DELETE` of the loaded language model is
   `409 model_in_use`. `GET /v1/models` lists language models next to speech models, each with
   `type: "language"` and `roles: ["language"]` (section 4.5); dictation models carry
@@ -1219,8 +1271,9 @@ in the OpenAI shape, modelled on llama.cpp's `llama-server`. User token. The bod
   `presence_penalty`, `frequency_penalty` (-2 to 2), `tools`, `tool_choice` (`auto`, `none`,
   `required`, or a named function, which keeps only that tool and requires a call),
   `parallel_tool_calls` (default `false`, as in `llama-server`), `response_format`
-  (`text`, `json_object`, `json_schema`), `user`, and `chat_template_kwargs` (a `llama-server`
-  extension, e.g. `{"enable_thinking": false}`).
+  (`text`, `json_object`, `json_schema`), `user`, `chat_template_kwargs` (a `llama-server`
+  extension, e.g. `{"enable_thinking": false}`), and `keep_alive` (Ollama's field: how long the
+  model stays loaded after this request; section 4.6).
 - **Sampling defaults** are `llama-server`'s: temperature 0.8, top_p 0.95, top_k 40, min_p 0.05,
   a random seed. `temperature: 0` is greedy.
 - **Unsupported options are refused, never ignored.** Any other field (`n` above 1, `logprobs`,
@@ -1287,7 +1340,7 @@ source (`src/api.rs`, `src/audio.rs`, `src/auth.rs`, `src/catalog.rs`,
 | 401 | `unauthorized` |
 | 403 | `loopback_only` (`/v1/local/shutdown` from a non-loopback caller), `admin_required` (a valid user token used on an admin-only route -- see section 3), `network_not_private` (a non-loopback caller under `network_mode: "lan"`/`"tailscale"` while the live check doesn't currently allow it -- see 3.1) |
 | 404 | `model_not_found`, `operation_not_found`, `model_not_installed` (verify and remove of a never-installed id; **a transcription/translation or chat completion naming a model that isn't downloaded or isn't a known id at all -- see 4.3**; `GET /v1/models/{id}` for a non-callable id) |
-| 409 | `already_installed`, `operation_conflict`, `operation_finished` (cancelling a terminal operation), `model_in_use` (removing the selected model), `model_not_installed` (select, before install), **`needs_verification`** (select, or a transcription/translation naming a downloaded-but-unverified model -- see 4), `model_load_failed` (select, or a per-request swap whose load failed -- see 4.3; the previously resident model is left untouched), `unowned_model_path` (refusing to remove a file outside the managed store), `model_loading` (select/load of a different model while a background load is already in progress -- see 4.2) |
+| 409 | `already_installed`, `operation_conflict`, `operation_finished` (cancelling a terminal operation), `model_in_use` (removing the selected model), `model_not_installed` (select, before install), **`needs_verification`** (select, or a transcription/translation naming a downloaded-but-unverified model -- see 4), `model_load_failed` (select, or a per-request swap whose load failed -- see 4.3; the previously resident model is left untouched), `unowned_model_path` (refusing to remove a file outside the managed store), `model_loading` (select/load of a different model while a background load is already in progress -- see 4.2), `insufficient_memory` (a load that does not fit beside the pinned dictation model -- see 4.6) |
 | 413 | `audio_too_long` (payload too large) |
 | 422 | `streaming_unsupported` (socket event only, section 5a), `unsupported_capability`, `unsupported_target_language` (translation into a language the model does not offer; also a socket event, section 5a), `engine_unsupported`, `engine_rejected_option`, `prompt_too_long`, `size_mismatch` (import exceeds catalog size), `hash_mismatch` (import/verify SHA-256 or size mismatch) |
 | 429 | `queue_full`, `stream_busy` (socket event only, section 5a) |
