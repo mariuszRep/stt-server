@@ -61,6 +61,8 @@ workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visi
   `scripts/export_campplus_weights.py`; golden features and embeddings from `scripts/campplus_golden.py` in
   `tests/speaker_golden.json`; the two-voice fixture from `scripts/make_two_speaker_fixture.ps1`)
 - `src/import_user.rs` — copy a user's models into a machine-wide install
+- `src/shared_models.rs` — one-time, journaled move of pre-0.3.9 hash-named downloads into the
+  shared models folder (`user_models_dir`, default `%USERPROFILE%\models`) with readable names
 - `src/store.rs` migrations; `src/discovery.rs`, `src/autostart.rs`, `src/service.rs`,
   `src/sysinfo.rs`
 - `src/auth.rs` access levels; `src/network.rs` network modes; `src/selfupdate.rs` updates;

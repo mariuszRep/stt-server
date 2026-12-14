@@ -479,8 +479,14 @@ pub async fn download_model_with_timeout(
         .map(|info| info.len())
         .unwrap_or(0);
     let needed = disk_required_bytes(file.size_bytes, partial_len);
-    let available = free_space_bytes(&app.data_dir)
+    let mut available = free_space_bytes(&app.data_dir)
         .map_err(|error| DownloadFailure::new("internal_error", error.to_string()))?;
+    // The verified file ends in the shared models folder, which may be on another drive.
+    let target = crate::store::download_dir(&app)
+        .map_err(|error| DownloadFailure::new("internal_error", error.message))?;
+    if let Ok(target_free) = free_space_bytes(&target) {
+        available = available.min(target_free);
+    }
     if available < needed {
         return Err(DownloadFailure::new(
             ERROR_CODE_INSUFFICIENT_DISK_SPACE,

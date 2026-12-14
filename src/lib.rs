@@ -32,6 +32,7 @@ pub mod selfupdate;
 #[cfg(windows)]
 pub mod service;
 pub mod service_names;
+pub mod shared_models;
 pub mod speaker;
 pub mod store;
 pub mod subtitles;

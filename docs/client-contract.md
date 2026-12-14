@@ -141,23 +141,28 @@ From `crate::app::data_dir()`:
   `%PROGRAMDATA%\OpenVibeAI\STT Server` (falls back to
   `C:\ProgramData\...` if `PROGRAMDATA` is unset).
 
-The drop-in models folder (manually copied `.gguf` files, picked up by
-`POST /models/manage/refresh`) defaults to
-`%LOCALAPPDATA%\OpenVibeAI\STT Server\models` for a normal run (note: a
-different vendor/product path segment than the data dir above -- this is
-intentional, matching `crate::app::default_user_models_dir`) and has no
-default at all under a LocalSystem service run; a service install instead
-records the installing user's path explicitly as the `user_models_dir`
-setting (`PATCH /v1/local/config`). A client that wants to tell the user
-where to drop files should read `GET /v1/local/config`'s
-`user_models_dir` rather than hardcoding either path.
+The **shared models folder** (`user_models_dir`) holds every model the server downloads or
+imports, under the catalog's plain file name (for example `parakeet-unified-en-0.6b-Q4_K_M.gguf`;
+a second file with the same name gets `-<first 8 hex of its SHA-256>` added, so nothing is ever
+overwritten), and the `.gguf` files a person copies in by hand (picked up by
+`POST /models/manage/refresh`). It belongs to the computer, not to the server, so other tools can
+use the same files. Defaults: `%USERPROFILE%\models` for the normal per-user install;
+`<data dir>\models` for a machine-wide install or any custom `--data-dir`. A client that wants to
+tell the user where models are should read `GET /v1/local/config`'s `user_models_dir` rather than
+hardcoding a path.
 
 The folder can be changed at any time, with `--models-dir <folder>` when the server is started (for
 that process) or `PATCH /v1/local/config` with `{"user_models_dir": "<folder>"}` (stored, applied at
 once, and it replaces a `--models-dir` choice). `<folder>` is `"default"`, `"ollama"` (Ollama's own
 folder: `OLLAMA_MODELS` or `%USERPROFILE%\.ollama\models`, whichever has models) or an absolute
-path. Models the server downloads always go to its data directory, and stay usable whatever this
-folder is.
+path. New downloads go to the folder in effect; models already installed stay where they are and
+stay usable. A folder another program manages (Ollama's) is only read: the server never writes,
+renames or deletes there, and downloads then go to the default shared folder.
+
+On the first start of 0.3.9 or later, models an older version downloaded into
+`<data dir>\models` under their SHA-256 are moved to the shared folder with readable names (the
+state database is copied to `state.db.before-shared-models-folder.bak` first; a move cut short is
+finished or undone on the next start). Model ids and the selected model do not change.
 
 ## 3. Auth, CORS, LAN mode
 
