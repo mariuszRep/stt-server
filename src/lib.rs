@@ -12,6 +12,7 @@ pub mod cli;
 pub mod discovery;
 pub mod download;
 pub mod dropin;
+pub mod embeddings_api;
 pub mod engine;
 pub mod errors;
 pub mod format;
