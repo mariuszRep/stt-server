@@ -769,7 +769,7 @@ The shape follows Ollama's scheduler (`keep_alive`, `OLLAMA_KEEP_ALIVE`, `/api/p
   keeps the model loaded; a duration (`"5m"`, `"30m"`, `"1h30m"`, `"300ms"`) or a number of
   seconds (`300`, `"300"`) keeps it that long after its last use; `0` / `"0"` unloads it as soon
   as it is free. An unusable value is `400 invalid_keep_alive`. Accepted on
-  `POST /v1/chat/completions` (JSON field), on `/v1/audio/transcriptions` and
+  `POST /v1/chat/completions` and `POST /v1/embeddings` (JSON field), on `/v1/audio/transcriptions` and
   `/v1/audio/translations` (multipart field), and on the warm-up call. A request without
   `keep_alive` keeps the keep-alive the model already has (the warm-up's, or an earlier
   request's); a model loaded without one gets the default. So the application that warms a model
@@ -777,9 +777,10 @@ The shape follows Ollama's scheduler (`keep_alive`, `OLLAMA_KEEP_ALIVE`, `/api/p
 - **Warm-up: `POST /models/manage/{id}/load`** (user token; optional JSON body
   `{"keep_alive": ...}`) answers at once: `200 {"state": "loaded", ...}` when the model is already
   loaded (its keep-alive is renewed), else `202 {"model", "kind": "llm" | "speech", "state":
-  "loading", "loaded": false, "keep_alive"}` while it loads in the background. A request for the
+  "loading", "loaded": false, "keep_alive"}` while it loads in the background (`kind` is
+  `"embedding"` for an embedding model). A request for the
   model meanwhile **waits for that load** rather than failing or loading a second copy. A language
-  model loads beside the inference queue, so dictation is never held up by it; a speech model
+  or embedding model loads beside the inference queue, so dictation is never held up by it; a speech model
   shares the engine with transcription and takes its turn in the queue. `keep_alive: 0` unloads now
   (`200 {"state": "unloaded", "unloaded": bool}`). A model that cannot load at all (not installed,
   needs verification) is refused before anything starts; a load that fails in the background is
@@ -787,10 +788,11 @@ The shape follows Ollama's scheduler (`keep_alive`, `OLLAMA_KEEP_ALIVE`, `/api/p
 - **`POST /models/manage/{id}/unload`** frees the model at once and cancels a load of it still
   running (the loaded model is dropped the moment that load ends). A request still running on a
   language model keeps its own handle; the speech model waits for a running transcription.
-- **Several roles side by side, within memory.** One model per role (speech, language) stays
-  loaded. Before a load the server estimates the model's need (file size plus a context
+- **Several roles side by side, within memory.** One model per role (speech, language,
+  embeddings) stays loaded; the embedding model is never pinned and is let go by the same
+  least-recently-used rule as a language model. Before a load the server estimates the model's need (file size plus a context
   allowance: half the file again, at least 512 MiB, for a language model; a quarter, at least
-  128 MiB, for a speech model) against free memory (the graphics device's free memory when it
+  128 MiB, for a speech model; half the file again, at least 128 MiB, for an embedding model) against free memory (the graphics device's free memory when it
   reports one and the backend is not `cpu`, else available RAM). The model already loaded for the
   same role is replaced, so its memory counts as free. When that is not enough, the least
   recently used model that is not pinned and not in use is unloaded; only when pinned models alone
@@ -1321,6 +1323,50 @@ in the OpenAI shape, modelled on llama.cpp's `llama-server`. User token. The bod
 - **Errors** use the envelope of section 6 plus OpenAI's `type` (`invalid_request_error`,
   `server_error`) and `param` fields; only chat completions errors carry them.
 
+## 5f. Text embeddings (embedding models)
+
+`POST /v1/embeddings` returns text embeddings from an installed **embedding model** (role
+`embeddings`, type `embedding`, registry kind `embedding` with task `text-embedding`) in the
+OpenAI shape. User token. The body is JSON.
+
+```json
+{ "model": "nomic-embed-text-v1.5",
+  "input": ["search_document: The cat sat on the mat.", "search_query: where did the cat sit?"],
+  "encoding_format": "float", "dimensions": 256, "keep_alive": "10m" }
+```
+
+- **Model.** `model` names an installed, verified embedding model; a speech or language model gets
+  `400 model_not_embedding`, an id that is no model `404 model_not_found`, a catalog model not
+  installed `404 model_not_installed`, one needing verification `409 needs_verification`. Chat
+  completions refuse an embedding model (`400 model_not_language`) and the speech routes
+  (transcription, translation, setting the default) refuse it too (`400 model_not_speech`). The
+  catalog ships `nomic-embed-text-v1.5` (nomic-ai/nomic-embed-text-v1.5-GGUF,
+  `nomic-embed-text-v1.5.Q8_0.gguf`, 146,146,432 bytes, 768 dimensions), installed like any other
+  model and downloaded only when chosen.
+- **Task prefixes are the client's.** The server embeds the text exactly as sent. nomic-embed-text
+  expects each input to start with its task: `search_query: ` for a query, `search_document: ` for
+  a text to be found (also `clustering: `, `classification: `).
+- **Fields.** `input`: a string or a list of up to 2048 strings, none empty (one vector per input,
+  in order). Token arrays (lists of integers) are refused, `400 unsupported_input`: their ids
+  belong to OpenAI's tokenizer, not the local model's. `encoding_format`: `float` (default, JSON
+  numbers) or `base64` (the little-endian `f32` bytes, as OpenAI sends them). `dimensions`: on a
+  Matryoshka model (the catalog's `matryoshka_dimensions`; nomic v1.5 was trained at 768, 512,
+  256, 128 and 64) the vectors are cut to that length and normalised again; any length up to the
+  model's own is accepted, the trained ones are best. On any other model only its own length is
+  accepted (`400 unsupported_parameter`); more than the model's length is `400 invalid_value`.
+  `keep_alive` (Ollama's, section 4.6) and `user` are accepted; other fields are ignored.
+- **Engine.** llama.cpp in embedding mode with the pooling the model declares (mean for nomic);
+  each input gets the model's trained window capped at 8192 tokens (2048 for nomic), and a longer
+  input is `400 context_length_exceeded` (no silent truncation). Inputs are packed into passes of
+  up to 16. Every vector is normalised to unit length, so a dot product is the cosine similarity.
+- **Response:** `{"object": "list", "data": [{"object": "embedding", "index", "embedding"}],
+  "model", "usage": {"prompt_tokens", "total_tokens"}}`.
+- **Loading and queue.** The model loads on the first request or a warm-up (section 4.6), beside
+  the inference queue, so dictation is never held up by the load. The computation waits in the
+  single queue like a chat request and hands the slot to a live dictation turn between passes.
+  `inference_timeout_ms` bounds it.
+- **Errors** carry OpenAI's `type` and `param` as in section 5e.
+
 ## 6. Error envelope and codes
 
 Every non-2xx JSON error:
@@ -1336,7 +1382,7 @@ source (`src/api.rs`, `src/audio.rs`, `src/auth.rs`, `src/catalog.rs`,
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `invalid_boost` (too many or too long `boost` words, or a `boost_weight` that is not a number above 0 and at most 10, or sent without words), `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend`; chat completions only (section 5e): `invalid_json`, `invalid_request`, `unsupported_parameter`, `unsupported_content_type`, `invalid_value`, `invalid_type`, `missing_required_parameter`, `context_length_exceeded`, `model_not_language`, `model_not_speech` (a language model sent to a speech route) |
+| 400 | `invalid_request_error` (`/v1/audio/vad` and `/v1/audio/embeddings` only: an out-of-range or non-numeric parameter, a malformed `segments`, or an unknown field -- sections 5b and 5c), `missing_file`, `missing_model`, `invalid_boost` (too many or too long `boost` words, or a `boost_weight` that is not a number above 0 and at most 10, or sent without words), `duplicate_field`, `unexpected_field`, `invalid_multipart`, `invalid_body`, `invalid_audio`, `unsupported_audio`, `audio_too_short`, `invalid_temperature`, `invalid_priority`, `invalid_bind_host`, `invalid_bind_port`, `invalid_network_mode`, `invalid_cors_origins`, `invalid_queue_max_waiting`, `invalid_queue_wait_timeout_ms`, `invalid_inference_timeout_ms`, `invalid_user_models_dir`, `invalid_model`, `invalid_quant`, `invalid_backend`; chat completions only (section 5e): `invalid_json`, `invalid_request`, `unsupported_parameter`, `unsupported_content_type`, `invalid_value`, `invalid_type`, `missing_required_parameter`, `context_length_exceeded`, `model_not_language`, `model_not_speech` (a language or embedding model sent to a speech route); embeddings only (section 5f): `model_not_embedding`, `unsupported_input` |
 | 401 | `unauthorized` |
 | 403 | `loopback_only` (`/v1/local/shutdown` from a non-loopback caller), `admin_required` (a valid user token used on an admin-only route -- see section 3), `network_not_private` (a non-loopback caller under `network_mode: "lan"`/`"tailscale"` while the live check doesn't currently allow it -- see 3.1) |
 | 404 | `model_not_found`, `operation_not_found`, `model_not_installed` (verify and remove of a never-installed id; **a transcription/translation or chat completion naming a model that isn't downloaded or isn't a known id at all -- see 4.3**; `GET /v1/models/{id}` for a non-callable id) |

@@ -30,6 +30,12 @@ both sharing one pipeline (parse → decode → plan → queue → run → forma
 llama.cpp's `llama-server` does: the model's own chat template, streaming, `tools`, `response_format`
 JSON schemas, token usage; options it cannot honour are refused, never ignored. The model loads on the first request
 that names it.
+`POST /v1/embeddings` (section 5f) returns text embeddings from an installed embedding model in the OpenAI
+shape (`input` a string or a list of strings, `encoding_format` `float` or `base64`, `dimensions` on a
+Matryoshka model), through llama.cpp with the pooling the model declares; vectors are unit length. The
+catalog offers `nomic-embed-text-v1.5` (Q8_0, about 146 MB, downloaded only when chosen). The server adds
+no task prefix: nomic-embed-text expects the client to start each input with `search_query: ` or
+`search_document: `.
 `POST /v1/audio/vad` (a local extension, section 5b of `docs/client-contract.md`) finds the speech
 segments of a finished recording with Silero VAD v5 running in-process (pure Rust, no ONNX runtime,
 no loaded model needed): fields `file`, `threshold`, `min_speech_ms`, `min_silence_ms`,
@@ -222,7 +228,7 @@ running.
 ## Model residency: keep_alive and warm-up
 
 The dictation model (the default speech model) is pinned: always loaded, never let go. Every
-other model unloads after five minutes idle. Requests (`/v1/chat/completions` JSON field,
+other model unloads after five minutes idle. Requests (`/v1/chat/completions` and `/v1/embeddings` JSON field,
 transcription/translation multipart field) and the warm-up call can set Ollama's `keep_alive`:
 `"forever"` or `-1`, a duration such as `"5m"` or `"30m"`, a number of seconds, or `0` to unload
 now. The default is the `keep_alive` setting (`PATCH /v1/local/config`, live) or `--keep-alive`
@@ -230,8 +236,8 @@ for one process.
 
 `POST /models/manage/{id}/load` (optional body `{"keep_alive": "30m"}`) answers at once, 202
 `state: "loading"`, and loads in the background, so a dictation is never held up; a request for
-that model meanwhile waits for the load. A language model and a speech model stay loaded side by
-side; before a load the server compares the model's estimated need with free memory and lets go
+that model meanwhile waits for the load. A speech, a language and an embedding model stay loaded side by
+side (one per role; the embedding model is never pinned); before a load the server compares the model's estimated need with free memory and lets go
 of the least recently used model that is not pinned, refusing (409 `insufficient_memory`) only
 when the pinned model alone leaves too little. `GET /models/manage/loaded` lists what is loaded,
 with `expires_at`. Details: `docs/client-contract.md` section 4.6.
