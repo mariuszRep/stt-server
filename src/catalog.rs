@@ -32,6 +32,8 @@ pub enum ModelRole {
     Dictation,
     /// Chat completions.
     Language,
+    /// Text embeddings (`/v1/embeddings`).
+    Embeddings,
 }
 
 impl ModelRole {
@@ -40,6 +42,7 @@ impl ModelRole {
         match self {
             Self::Dictation => "dictation",
             Self::Language => "language",
+            Self::Embeddings => "embeddings",
         }
     }
 
@@ -48,6 +51,7 @@ impl ModelRole {
         match self {
             Self::Dictation => "speech",
             Self::Language => "language",
+            Self::Embeddings => "embedding",
         }
     }
 }
@@ -74,6 +78,11 @@ pub struct CatalogModel {
     pub license: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language_count: Option<u32>,
+    /// An embedding model trained Matryoshka-style: its vectors keep their meaning when cut to a
+    /// shorter length, so `dimensions` may shorten them. The lengths it was trained at, longest
+    /// (its own) first. `None`: `dimensions` may only name the model's own length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matryoshka_dimensions: Option<Vec<u32>>,
     pub languages: Vec<String>,
     pub capabilities: ModelClaims,
     pub speed_score: Option<u32>,
@@ -133,6 +142,13 @@ fn is_dictation(role: &ModelRole) -> bool {
 pub fn language_models() -> Result<Vec<CatalogModel>, serde_json::Error> {
     let language: Catalog = serde_json::from_str(include_str!("../catalog/language-models.json"))?;
     Ok(language.models)
+}
+
+/// This server's own embedding models (`catalog/embedding-models.json`), after the language models.
+pub fn embedding_models() -> Result<Vec<CatalogModel>, serde_json::Error> {
+    let embedding: Catalog =
+        serde_json::from_str(include_str!("../catalog/embedding-models.json"))?;
+    Ok(embedding.models)
 }
 
 pub fn catalog_model<'a>(app: &'a App, id: &str) -> ApiResult<&'a CatalogModel> {
@@ -197,8 +213,12 @@ pub fn catalog_match_by_hash<'a>(
 /// live answer. See `docs/client-contract.md` for the documented difference
 /// between the two endpoints.
 pub fn capability_matrix(model: &CatalogModel) -> Value {
-    if model.role == ModelRole::Language {
-        return language_capabilities();
+    match model.role {
+        ModelRole::Language => return language_capabilities(),
+        ModelRole::Embeddings => {
+            return embedding_capabilities(model.matryoshka_dimensions.as_deref())
+        }
+        ModelRole::Dictation => {}
     }
     let multi_language = model.languages.len() > 1;
     let has_timestamps = model.capabilities.timestamps != "none";
@@ -298,6 +318,21 @@ pub fn language_capabilities() -> Value {
     })
 }
 
+/// What `/v1/embeddings` honours on an embedding model. `dimensions` shortens the vectors only on
+/// a Matryoshka model (`trained`: the lengths it was trained at).
+pub fn embedding_capabilities(trained: Option<&[u32]>) -> Value {
+    let dimensions = match trained {
+        Some(lengths) => json!({"status": "supported", "trained_dimensions": lengths}),
+        None => json!({"status": "unsupported", "reason": "model_lacks"}),
+    };
+    json!({
+        "input_list": {"status": "supported"},
+        "encoding_format": {"status": "supported", "values": ["float", "base64"]},
+        "dimensions": dimensions,
+        "token_input": {"status": "unsupported", "reason": "not_implemented"},
+    })
+}
+
 pub fn model_view(model: &CatalogModel, installed_quant: Option<&str>) -> Value {
     let files: Vec<Value> = model
         .files
@@ -333,7 +368,9 @@ pub fn model_view(model: &CatalogModel, installed_quant: Option<&str>) -> Value 
         "installed_quant": installed_quant,
         "installable": true,
     });
-    if let (ModelRole::Language, Some(row)) = (model.role, view.as_object_mut()) {
+    if let (ModelRole::Language | ModelRole::Embeddings, Some(row)) =
+        (model.role, view.as_object_mut())
+    {
         for speech_only in [
             "model_capabilities",
             "speed_score",

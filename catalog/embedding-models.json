@@ -1,0 +1,40 @@
+{
+  "catalog_version": 1,
+  "generated_at": "2026-12-15",
+  "models": [
+    {
+      "id": "nomic-ai/nomic-embed-text-v1.5-GGUF",
+      "revision": "0188c9bf409793f810680a5a431e7b899c46104c",
+      "slug": "nomic-embed-text-v1.5",
+      "name": "Nomic Embed Text v1.5",
+      "architecture": "nomic-bert",
+      "family": "nomic-bert",
+      "role": "embeddings",
+      "parameters": "137M",
+      "description": "Small text embedding model for search and retrieval; 768 dimensions, Matryoshka (shortens to 512, 256, 128 or 64); the client adds the task prefix (search_query: , search_document: )",
+      "base_model": "nomic-ai/nomic-embed-text-v1.5",
+      "license": "apache-2.0",
+      "matryoshka_dimensions": [768, 512, 256, 128, 64],
+      "languages": ["en"],
+      "capabilities": {
+        "streaming": false,
+        "translate": false,
+        "lang_detect": false,
+        "timestamps": "none"
+      },
+      "speed_score": null,
+      "accuracy_score": null,
+      "files": [
+        {
+          "filename": "nomic-embed-text-v1.5.Q8_0.gguf",
+          "quant": "Q8_0",
+          "size_bytes": 146146432,
+          "sha256": "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7"
+        }
+      ],
+      "default_quant": "Q8_0",
+      "recommended": false,
+      "recommended_rank": null
+    }
+  ]
+}

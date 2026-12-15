@@ -700,6 +700,7 @@ mod tests {
             base_model: None,
             license: "mit".to_owned(),
             language_count: None,
+            matryoshka_dimensions: None,
             languages: vec!["en".to_owned()],
             capabilities: ModelClaims {
                 streaming: false,

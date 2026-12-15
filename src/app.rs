@@ -23,6 +23,12 @@ pub struct LoadedLanguage {
     pub engine: LlamaEngine,
 }
 
+/// The embedding model that is ready: one per role, like the language model.
+pub struct LoadedEmbedding {
+    pub id: String,
+    pub embedder: Arc<crate::llama_engine::LoadedEmbedder>,
+}
+
 pub struct App {
     pub catalog: Vec<CatalogModel>,
     /// Which version of the embedded catalog this is; see [`CatalogInfo`].
@@ -47,6 +53,10 @@ pub struct App {
     /// One language-model load at a time. Loading runs beside the inference queue, not in it, so a
     /// model being loaded never holds up speech; a request already running keeps its own handle.
     pub language_loading: tokio::sync::Mutex<()>,
+    /// The embedding model `/v1/embeddings` runs on; loaded by the first request that names it.
+    pub embedding: Mutex<Option<LoadedEmbedding>>,
+    /// One embedding-model load at a time, beside the inference queue like a language model's.
+    pub embedding_loading: tokio::sync::Mutex<()>,
     /// Which loaded models stay and for how long (keep_alive, idle unload, eviction), and the
     /// loads in flight; see `crate::residency`.
     pub residency: crate::residency::Residency,
@@ -695,6 +705,7 @@ pub fn open_app_at_full(
     let mut catalog: Catalog =
         serde_json::from_str(include_str!("../catalog/handy-2026-08-17.json"))?;
     catalog.models.extend(crate::catalog::language_models()?);
+    catalog.models.extend(crate::catalog::embedding_models()?);
     fs::create_dir_all(data_dir.join("models"))?;
     fs::create_dir_all(data_dir.join("staging"))?;
     let token = token_file(&data_dir)?;
@@ -867,6 +878,8 @@ pub fn open_app_at_full(
         user_token,
         inference: InferenceQueue::new(),
         language_loading: tokio::sync::Mutex::new(()),
+        embedding: Mutex::new(None),
+        embedding_loading: tokio::sync::Mutex::new(()),
         residency: crate::residency::Residency::new(),
         vad_slots: tokio::sync::Semaphore::new(2),
         speaker_slots: tokio::sync::Semaphore::new(2),
