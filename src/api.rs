@@ -256,7 +256,11 @@ pub async fn patch_config(
             }
             .map_err(internal)?;
             let shown = stored.or_else(|| {
-                crate::app::default_user_models_dir().map(|dir| dir.to_string_lossy().into_owned())
+                Some(
+                    crate::app::default_user_models_dir(&app.data_dir)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
             });
             response.insert("user_models_dir".to_owned(), json!(shown));
         }
@@ -1204,11 +1208,16 @@ pub async fn remove_model(
         ));
     }
     let path = installed.path.clone();
-    let model_root = std::fs::canonicalize(app.data_dir.join("models")).map_err(internal)?;
-    if !std::fs::canonicalize(&path)
-        .map_err(internal)?
-        .starts_with(&model_root)
-    {
+    // A downloaded or imported file lives in the shared models folder (or, before 0.3.9, the
+    // data folder); the server wrote it and may remove it. Never one in Ollama's folder.
+    let canonical = std::fs::canonicalize(&path).map_err(internal)?;
+    let in_other_programs_folder = crate::ollama::find()
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .is_some_and(|dir| canonical.starts_with(dir))
+        || canonical
+            .parent()
+            .is_some_and(crate::store::managed_by_another_program);
+    if in_other_programs_folder {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "unowned_model_path",

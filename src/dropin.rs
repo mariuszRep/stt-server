@@ -225,6 +225,21 @@ async fn scan_and_register(
     // already correctly registered (or just got re-registered here) so the
     // directory scan below doesn't re-process them as brand-new files.
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Files the server itself downloaded or imported into this folder are already registered:
+    // never hash or report them as duplicates.
+    {
+        let db = app.db.lock().map_err(|error| error.to_string())?;
+        let mut query = db
+            .prepare("SELECT path FROM installed WHERE source<>?1")
+            .map_err(|error| error.to_string())?;
+        let paths = query
+            .query_map(params![SOURCE_USER_FOLDER], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        for path in paths.flatten() {
+            let path = PathBuf::from(path);
+            seen.insert(path.canonicalize().unwrap_or(path));
+        }
+    }
     let existing = registered_user_folder_rows(app)?;
     let total_candidates = existing.len();
     let mut done_items = 0u64;
@@ -565,6 +580,13 @@ pub async fn run_refresh(app: Arc<App>, operation_id: String) {
         return;
     };
 
+    // Ollama's folder is read by `ollama::sync_models_dir` above; the files the person drops in
+    // sit in the shared folder downloads go to.
+    let dir = if store::managed_by_another_program(&dir) {
+        store::download_dir(&app).unwrap_or(dir)
+    } else {
+        dir
+    };
     let result = if dir.exists() {
         scan_and_register(&app, &operation_id, &dir, &app.catalog).await
     } else {
