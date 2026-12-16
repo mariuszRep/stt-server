@@ -167,11 +167,13 @@ fn parse_go_duration(text: &str) -> Option<(bool, Duration)> {
     Some((negative, Duration::from_secs_f64(total.min(1e12))))
 }
 
-/// The two roles a model can be loaded for; one model per role at a time.
+/// The roles a model can be loaded for; one model per role at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Speech,
     Language,
+    /// Text embeddings: never pinned, loaded beside the inference queue like a language model.
+    Embeddings,
 }
 
 impl Role {
@@ -179,18 +181,21 @@ impl Role {
         match self {
             Role::Speech => "speech",
             Role::Language => "llm",
+            Role::Embeddings => "embedding",
         }
     }
 }
 
 /// A rough memory need: the weights (the file) plus room for the context. A language model gets
 /// half its file size again (its key-value cache for the 8192-token window the chat route uses,
-/// at least 512 MiB), a speech model a quarter (encoder activations, at least 128 MiB).
+/// at least 512 MiB), a speech model a quarter (encoder activations, at least 128 MiB), an
+/// embedding model half again (activations for a window of 16 inputs, at least 128 MiB).
 pub fn estimate_bytes(role: Role, file_bytes: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
     let extra = match role {
         Role::Language => (file_bytes / 2).max(512 * MIB),
         Role::Speech => (file_bytes / 4).max(128 * MIB),
+        Role::Embeddings => (file_bytes / 2).max(128 * MIB),
     };
     file_bytes.saturating_add(extra)
 }
@@ -652,8 +657,8 @@ pub fn estimated_need(app: &App, id: &str, role: Role) -> u64 {
     estimate_bytes(role, file_bytes(app, id))
 }
 
-/// The ids loaded in each slot now.
-fn loaded_ids(app: &App) -> (Option<String>, Option<String>) {
+/// The ids loaded in each slot now: speech, language, embeddings.
+fn loaded_ids(app: &App) -> (Option<String>, Option<String>, Option<String>) {
     let speech = app
         .loaded
         .lock()
@@ -664,17 +669,23 @@ fn loaded_ids(app: &App) -> (Option<String>, Option<String>) {
         .lock()
         .ok()
         .and_then(|slot| slot.as_ref().map(|loaded| loaded.id.clone()));
-    (speech, language)
+    let embedding = app
+        .embedding
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|loaded| loaded.id.clone()));
+    (speech, language, embedding)
 }
 
 /// Brings the bookkeeping in line with the slots: a loaded model nobody reported gets an entry
 /// with the default keep-alive, an entry whose model is no longer loaded goes.
 pub fn reconcile(app: &App) {
-    let (speech, language) = loaded_ids(app);
+    let (speech, language, embedding) = loaded_ids(app);
     let keep_alive = default_keep_alive(app);
     for (id, role) in [
         (speech.as_ref(), Role::Speech),
         (language.as_ref(), Role::Language),
+        (embedding.as_ref(), Role::Embeddings),
     ] {
         if let Some(id) = id {
             app.residency
@@ -682,7 +693,11 @@ pub fn reconcile(app: &App) {
         }
     }
     if let Ok(mut entries) = app.residency.entries.lock() {
-        entries.retain(|id, _| Some(id) == speech.as_ref() || Some(id) == language.as_ref());
+        entries.retain(|id, _| {
+            Some(id) == speech.as_ref()
+                || Some(id) == language.as_ref()
+                || Some(id) == embedding.as_ref()
+        });
     }
 }
 
@@ -779,6 +794,7 @@ pub fn make_room(app: &App, id: &str, role: Role) -> ApiResult<()> {
             .map(|resident| resident.role);
         let _ = match role {
             Some(Role::Language) => drop_language(app, &victim)?,
+            Some(Role::Embeddings) => drop_embedding(app, &victim)?,
             // A transcription still running keeps its own handle; the memory goes when it ends.
             Some(Role::Speech) => drop_speech(app, &victim)?,
             None => false,
@@ -791,6 +807,18 @@ pub fn make_room(app: &App, id: &str, role: Role) -> ApiResult<()> {
 /// Clears the language slot if it holds `id`. A request still running keeps its own handle.
 pub fn drop_language(app: &App, id: &str) -> ApiResult<bool> {
     let mut slot = app.language.lock().map_err(internal)?;
+    let matched = slot.as_ref().is_some_and(|loaded| loaded.id == id);
+    if matched {
+        *slot = None;
+    }
+    drop(slot);
+    app.residency.forget(id);
+    Ok(matched)
+}
+
+/// Clears the embedding slot if it holds `id`. A request still running keeps its own handle.
+pub fn drop_embedding(app: &App, id: &str) -> ApiResult<bool> {
+    let mut slot = app.embedding.lock().map_err(internal)?;
     let matched = slot.as_ref().is_some_and(|loaded| loaded.id == id);
     if matched {
         *slot = None;
@@ -818,9 +846,13 @@ pub fn snapshot(app: &App) -> HashMap<String, Value> {
     reconcile(app);
     let pinned = pinned_id(app);
     let now = Instant::now();
-    let (speech, language) = loaded_ids(app);
+    let (speech, language, embedding) = loaded_ids(app);
     let mut out = HashMap::new();
-    for (id, role) in [(speech, Role::Speech), (language, Role::Language)] {
+    for (id, role) in [
+        (speech, Role::Speech),
+        (language, Role::Language),
+        (embedding, Role::Embeddings),
+    ] {
         if let Some(id) = id {
             let is_pinned = pinned.as_deref() == Some(id.as_str());
             let mut view = app.residency.view(&id, now, is_pinned);
@@ -869,6 +901,12 @@ pub async fn reap(app: &Arc<App>) {
             Role::Language => {
                 if app.residency.still_unloading(&id) {
                     let _ = drop_language(app, &id);
+                    eprintln!("unloaded {id}: idle past its keep_alive");
+                }
+            }
+            Role::Embeddings => {
+                if app.residency.still_unloading(&id) {
+                    let _ = drop_embedding(app, &id);
                     eprintln!("unloaded {id}: idle past its keep_alive");
                 }
             }
@@ -1149,6 +1187,65 @@ mod tests {
         loader.await.unwrap();
         assert_eq!(waiter.await.unwrap(), Ok(()));
         assert_eq!(residency.loading_role("llm"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_embedding_model_is_evicted_by_age_like_any_model_that_is_not_pinned() {
+        let residents = vec![
+            resident("dictation", Role::Speech, 1000, 3600, true),
+            resident("embedder", Role::Embeddings, 300, 900, false),
+            resident("llm", Role::Language, 2000, 60, false),
+        ];
+        // A speech load: the embedding model, least recently used, goes first.
+        let evict = plan_room(&residents, Role::Speech, 2200 * MIB, Some(1000 * MIB)).unwrap();
+        assert_eq!(evict, vec!["embedder".to_owned()]);
+        // More needed: the language model goes next; the pinned dictation model never.
+        let evict = plan_room(&residents, Role::Embeddings, 2500 * MIB, Some(400 * MIB)).unwrap();
+        assert_eq!(evict, vec!["llm".to_owned()]);
+        let evict = plan_room(&residents, Role::Language, 2600 * MIB, Some(400 * MIB)).unwrap();
+        assert_eq!(evict, vec!["embedder".to_owned()]);
+        // Younger than the language model: the language model goes first.
+        let younger = vec![
+            resident("embedder", Role::Embeddings, 300, 5, false),
+            resident("llm", Role::Language, 2000, 60, false),
+        ];
+        let evict = plan_room(&younger, Role::Speech, 2100 * MIB, Some(100 * MIB)).unwrap();
+        assert_eq!(evict, vec!["llm".to_owned()]);
+        assert!(plan_room(&residents, Role::Language, 99_999 * MIB, Some(0))
+            .unwrap_err()
+            .contains("dictation"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_embedding_model_unloads_after_its_keep_alive_and_is_never_pinned() {
+        let residency = Residency::new();
+        residency.touch(
+            "embedder",
+            Role::Embeddings,
+            KeepAlive::For(Duration::from_secs(60)),
+            1,
+        );
+        // The pinned id is the dictation model's; an embedding model never is.
+        let pinned = Some("dictation");
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(residency.due(Instant::now(), pinned).is_empty());
+        residency.begin_use("embedder");
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(residency.due(Instant::now(), pinned).is_empty(), "in use");
+        residency.end_use(
+            "embedder",
+            Role::Embeddings,
+            KeepAlive::For(Duration::from_secs(60)),
+        );
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(
+            residency.due(Instant::now(), pinned),
+            vec![("embedder".to_owned(), Role::Embeddings)]
+        );
+        let residents = residency.residents(pinned);
+        assert!(residents.iter().all(|resident| !resident.pinned));
+        assert_eq!(Role::Embeddings.as_str(), "embedding");
+        assert!(estimate_bytes(Role::Embeddings, 146 * MIB) > 146 * MIB);
     }
 
     #[tokio::test]

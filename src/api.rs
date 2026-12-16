@@ -948,20 +948,31 @@ pub async fn openai_model_by_id(
     Ok(Json(openai_model_entry(&app, &id, default_id.as_deref())?))
 }
 
-/// A language model serves chat completions only: the dictation routes refuse it.
-pub(crate) fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
-    let role = match catalog_model(app, id) {
+/// The role of a catalog model or an installed custom one; `None` when `id` is neither.
+pub(crate) fn model_role(app: &App, id: &str) -> ApiResult<Option<ModelRole>> {
+    Ok(match catalog_model(app, id) {
         Ok(model) => Some(model.role),
         Err(_) => installed_file(app, id)?.map(|file| file.custom_role()),
+    })
+}
+
+/// A language model serves chat completions only and an embedding model embeddings only: the
+/// dictation routes refuse both.
+pub(crate) fn require_dictation_model(app: &App, id: &str) -> ApiResult<()> {
+    let message = match model_role(app, id)? {
+        Some(ModelRole::Language) => {
+            "This is a language model; it serves /v1/chat/completions, not speech-to-text"
+        }
+        Some(ModelRole::Embeddings) => {
+            "This is an embedding model; it serves /v1/embeddings, not speech-to-text"
+        }
+        _ => return Ok(()),
     };
-    if role == Some(ModelRole::Language) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "model_not_speech",
-            "This is a language model; it serves /v1/chat/completions, not speech-to-text",
-        ));
-    }
-    Ok(())
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "model_not_speech",
+        message,
+    ))
 }
 
 /// True when `id` is either a known catalog model, or an installed custom
@@ -2128,6 +2139,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/chat/completions",
             post(crate::chat_api::chat_completions).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/embeddings",
+            post(crate::embeddings_api::embeddings).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/v1/audio/transcriptions",

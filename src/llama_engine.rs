@@ -50,26 +50,8 @@ impl LlamaEngine {
 impl Engine for LlamaEngine {
     fn load(&mut self, path: &Path, preference: &str) -> Result<BackendDiagnostic, String> {
         self.unload();
-        let backend = backend()?;
-        let mut fallback_reason = None;
-        if preference != "cpu" {
-            if backend.supports_gpu_offload() {
-                match load_model(backend, path, ALL_LAYERS) {
-                    Ok((model, log)) if places_weights_on_vulkan(&log) => {
-                        return self.keep(model, "Vulkan", None);
-                    }
-                    Ok(_) => {
-                        fallback_reason =
-                            Some("llama.cpp placed no weights on the Vulkan device".to_owned());
-                    }
-                    Err(error) => fallback_reason = Some(error),
-                }
-            } else {
-                fallback_reason = Some("Vulkan backend unavailable".to_owned());
-            }
-        }
-        let (model, _) = load_model(backend, path, 0)?;
-        self.keep(model, "CPU", fallback_reason)
+        let (model, observed_backend, fallback_reason) = load_best(path, preference)?;
+        self.keep(model, observed_backend, fallback_reason)
     }
 
     fn unload(&mut self) {
@@ -112,6 +94,34 @@ impl LlamaEngine {
         }));
         Ok(diagnostic)
     }
+}
+
+/// Loads `path` on the Vulkan device unless `preference` is `cpu` or Vulkan cannot hold it, else on
+/// the CPU. Returns the model, the backend that holds it and why it is not the GPU, if it is not.
+fn load_best(
+    path: &Path,
+    preference: &str,
+) -> Result<(LlamaModel, &'static str, Option<String>), String> {
+    let backend = backend()?;
+    let mut fallback_reason = None;
+    if preference != "cpu" {
+        if backend.supports_gpu_offload() {
+            match load_model(backend, path, ALL_LAYERS) {
+                Ok((model, log)) if places_weights_on_vulkan(&log) => {
+                    return Ok((model, "Vulkan", None));
+                }
+                Ok(_) => {
+                    fallback_reason =
+                        Some("llama.cpp placed no weights on the Vulkan device".to_owned());
+                }
+                Err(error) => fallback_reason = Some(error),
+            }
+        } else {
+            fallback_reason = Some("Vulkan backend unavailable".to_owned());
+        }
+    }
+    let (model, _) = load_model(backend, path, 0)?;
+    Ok((model, "CPU", fallback_reason))
 }
 
 /// llama.cpp's process-wide backend: initialised once, never freed, shared by every engine. Its
@@ -254,4 +264,208 @@ fn generate(model: &LlamaModel, prompt: &str, max_tokens: usize) -> Result<Strin
             .map_err(|error| error.to_string())?;
     }
     Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+// ---- Embedding models ----
+
+/// The longest input an embedding request gets, in tokens, whatever the model was trained for.
+const MAX_EMBEDDING_WINDOW: u32 = 8192;
+/// Inputs embedded together in one pass of the model.
+const MAX_SEQUENCES: usize = 16;
+
+/// An embedding model loaded in llama.cpp. Each request makes its own embedding context with the
+/// pooling the model declares (llama.cpp's default when the pooling is left unspecified).
+pub struct LoadedEmbedder {
+    pub(crate) model: LlamaModel,
+    pub diagnostic: BackendDiagnostic,
+}
+
+/// Why an embedding request failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedError {
+    /// Input `index` has `tokens` tokens and the window holds `window`.
+    TooLong {
+        index: usize,
+        tokens: usize,
+        window: usize,
+    },
+    /// Input `index` has no tokens.
+    Empty {
+        index: usize,
+    },
+    /// The request was stopped between passes (the client went away, the queue closed).
+    Stopped,
+    Failed(String),
+}
+
+/// The vectors of a request, in input order, each normalised to unit length, and the tokens read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    pub prompt_tokens: usize,
+}
+
+/// Loads an embedding model the way [`LlamaEngine::load`] loads a chat model, without the chat
+/// templates an embedding model does not have.
+pub fn load_embedder(path: &Path, preference: &str) -> Result<LoadedEmbedder, String> {
+    let (model, observed_backend, fallback_reason) = load_best(path, preference)?;
+    if model.n_embd() <= 0 {
+        return Err("the model has no embedding length".to_owned());
+    }
+    Ok(LoadedEmbedder {
+        model,
+        diagnostic: BackendDiagnostic {
+            observed_backend: observed_backend.to_owned(),
+            fallback_reason,
+        },
+    })
+}
+
+impl LoadedEmbedder {
+    /// The length of the vectors the model makes.
+    pub fn dimensions(&self) -> usize {
+        usize::try_from(self.model.n_embd_out())
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| usize::try_from(self.model.n_embd()).unwrap_or(0))
+    }
+
+    /// The token window each input gets: what the model was trained for, at most 8192.
+    pub fn window(&self) -> u32 {
+        self.model.n_ctx_train().clamp(1, MAX_EMBEDDING_WINDOW)
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.model.size()
+    }
+
+    /// Embeds `inputs` in order. Inputs are packed into passes of up to [`MAX_SEQUENCES`]
+    /// sequences and the window's worth of tokens; `between_passes` runs before every pass and
+    /// stops the request when it returns false (it hands the graphics chip to dictation).
+    pub fn embed(
+        &self,
+        inputs: &[String],
+        mut between_passes: impl FnMut() -> bool,
+    ) -> Result<Embedded, EmbedError> {
+        let window = self.window();
+        let limit = window as usize;
+        let vocab = self.model.vocab();
+        let tokenized: Vec<_> = inputs
+            .iter()
+            .map(|text| vocab.tokenize(text.as_bytes(), true, false))
+            .collect();
+        for (index, tokens) in tokenized.iter().enumerate() {
+            if tokens.is_empty() {
+                return Err(EmbedError::Empty { index });
+            }
+            if tokens.len() > limit {
+                return Err(EmbedError::TooLong {
+                    index,
+                    tokens: tokens.len(),
+                    window: limit,
+                });
+            }
+        }
+        let failed = |error: &dyn std::fmt::Display| EmbedError::Failed(error.to_string());
+        let params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(window))
+            .with_n_batch(window)
+            .with_n_ubatch(window)
+            .with_n_seq_max(MAX_SEQUENCES as u32)
+            .with_kv_unified(true)
+            .with_embeddings(true);
+        let backend = backend().map_err(|error| failed(&error))?;
+        let mut context = self
+            .model
+            .new_context(backend, params)
+            .map_err(|error| failed(&error))?;
+        let mut vectors = Vec::with_capacity(inputs.len());
+        let mut batch = LlamaBatch::new(limit, MAX_SEQUENCES as i32);
+        for pass in plan_passes(&tokenized, limit, MAX_SEQUENCES) {
+            if !between_passes() {
+                return Err(EmbedError::Stopped);
+            }
+            batch.clear();
+            for (sequence, index) in pass.clone().enumerate() {
+                for (position, token) in tokenized[index].iter().enumerate() {
+                    batch
+                        .add(*token, position as i32, &[sequence as i32], true)
+                        .map_err(|error| failed(&error))?;
+                }
+            }
+            context.clear_kv_cache();
+            context.decode(&mut batch).map_err(|error| failed(&error))?;
+            for sequence in 0..pass.len() {
+                let vector = context.embeddings_seq_ith(sequence as i32).map_err(|_| {
+                    EmbedError::Failed(
+                        "the model gives no pooled embedding (it declares no pooling)".to_owned(),
+                    )
+                })?;
+                vectors.push(normalized(vector));
+            }
+        }
+        Ok(Embedded {
+            vectors,
+            prompt_tokens: tokenized.iter().map(Vec::len).sum(),
+        })
+    }
+}
+
+/// Groups inputs, in order, into passes of at most `max_sequences` inputs and `window` tokens.
+fn plan_passes<T>(
+    tokenized: &[Vec<T>],
+    window: usize,
+    max_sequences: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut passes = Vec::new();
+    let mut start = 0;
+    let mut tokens = 0;
+    for (index, input) in tokenized.iter().enumerate() {
+        if index > start && (index - start == max_sequences || tokens + input.len() > window) {
+            passes.push(start..index);
+            start = index;
+            tokens = 0;
+        }
+        tokens += input.len();
+    }
+    if start < tokenized.len() {
+        passes.push(start..tokenized.len());
+    }
+    passes
+}
+
+/// `vector` scaled to unit length (a zero vector stays zero).
+pub fn normalized(vector: &[f32]) -> Vec<f32> {
+    let norm = vector
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum::<f64>()
+        .sqrt();
+    if norm == 0.0 {
+        return vector.to_vec();
+    }
+    vector
+        .iter()
+        .map(|x| (f64::from(*x) / norm) as f32)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passes_keep_order_and_respect_the_window_and_sequence_limits() {
+        let inputs: Vec<Vec<u8>> = [3, 3, 3, 5, 1, 1, 1].iter().map(|n| vec![0; *n]).collect();
+        assert_eq!(plan_passes(&inputs, 8, 16), vec![0..2, 2..4, 4..7]);
+        assert_eq!(plan_passes(&inputs, 100, 3), vec![0..3, 3..6, 6..7]);
+        assert_eq!(plan_passes(&inputs[..1], 3, 1), vec![0..1]);
+        assert!(plan_passes::<u8>(&[], 8, 16).is_empty());
+    }
+
+    #[test]
+    fn vectors_are_scaled_to_unit_length() {
+        assert_eq!(normalized(&[3.0, 4.0]), vec![0.6, 0.8]);
+        assert_eq!(normalized(&[0.0, 0.0]), vec![0.0, 0.0]);
+    }
 }

@@ -30,6 +30,8 @@ const SPEECH: &str = "speech";
 const SPEECH_TASKS: [&str; 1] = ["speech-to-text"];
 const LLM: &str = "llm";
 const LLM_TASKS: [&str; 1] = ["text-to-text"];
+const EMBEDDING: &str = "embedding";
+const EMBEDDING_TASKS: [&str; 1] = ["text-embedding"];
 
 /// `kind/provider/id`, the one string that names a model.
 fn model_ref(kind: &str, id: &str) -> String {
@@ -52,6 +54,7 @@ pub fn label_row(row: &mut Value, role: ModelRole, id: &str) {
     match role {
         ModelRole::Dictation => label(row, SPEECH, &SPEECH_TASKS, id),
         ModelRole::Language => label(row, LLM, &LLM_TASKS, id),
+        ModelRole::Embeddings => label(row, EMBEDDING, &EMBEDDING_TASKS, id),
     }
     row["type"] = json!(role.model_type());
     row["roles"] = json!([role.as_str()]);
@@ -407,6 +410,14 @@ mod tests {
         assert_eq!(row["tasks"], json!(["text-to-text"]));
         assert_eq!(row["type"], "language");
         assert_eq!(row["roles"], json!(["language"]));
+
+        let mut row = json!({"id": "nomic-embed-text-v1.5"});
+        label_row(&mut row, ModelRole::Embeddings, "nomic-embed-text-v1.5");
+        assert_eq!(row["kind"], "embedding");
+        assert_eq!(row["tasks"], json!(["text-embedding"]));
+        assert_eq!(row["type"], "embedding");
+        assert_eq!(row["roles"], json!(["embeddings"]));
+        assert_eq!(row["ref"], "embedding/stt-server/nomic-embed-text-v1.5");
     }
 
     #[test]

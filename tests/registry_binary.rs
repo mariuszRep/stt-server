@@ -84,6 +84,12 @@ fn the_binary_serves_the_registry_vocabulary_and_keeps_every_old_field() {
         .iter()
         .cloned()
         .partition(|row| row["type"] == "language");
+    let (embedding_rows, rows): (Vec<Value>, Vec<Value>) =
+        rows.into_iter().partition(|row| row["type"] == "embedding");
+    assert_eq!(embedding_rows.len(), 1);
+    assert_eq!(embedding_rows[0]["id"], "nomic-embed-text-v1.5");
+    assert_eq!(embedding_rows[0]["roles"], json!(["embeddings"]));
+    assert_eq!(embedding_rows[0]["kind"], "embedding");
     assert_eq!(rows.len(), 69);
     assert_eq!(language_rows.len(), 1);
     assert_eq!(language_rows[0]["id"], "qwen3-0.6b");
@@ -132,13 +138,13 @@ fn the_binary_serves_the_registry_vocabulary_and_keeps_every_old_field() {
     assert_eq!(parakeet["language_count"], 1);
     assert_eq!(parakeet["recommended"], true);
 
-    // The registry lists the 69 speech models, the language model and the two compiled-in ones, entry for state.
+    // The registry lists the 69 speech models, the language model, the embedding model and the two compiled-in ones, entry for state.
     assert_eq!(registry["object"], "list");
     assert_eq!(registry["schema_version"], 1);
     let entries = registry["data"].as_array().unwrap();
     let states = registry["states"].as_array().unwrap();
-    assert_eq!(entries.len(), 72);
-    assert_eq!(states.len(), 72);
+    assert_eq!(entries.len(), 73);
+    assert_eq!(states.len(), 73);
     for (entry, state) in entries.iter().zip(states) {
         let (kind, provider, id) = (&entry["kind"], &entry["provider"], &entry["id"]);
         assert_eq!(
