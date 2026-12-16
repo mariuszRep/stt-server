@@ -104,6 +104,30 @@ pub async fn import_user_models(
 /// Compares two paths lexically (case-insensitively, as Windows paths are)
 /// without touching disk -- mirrors `app::install_scope_for`'s approach so
 /// this works even when one side doesn't exist yet.
+/// Model files another install's registry lists (its downloads and imports), opened read only.
+fn registered_model_paths(from: &Path) -> Vec<PathBuf> {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        from.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut query) =
+        db.prepare("SELECT path FROM installed WHERE source NOT IN ('user_folder','ollama')")
+    else {
+        return Vec::new();
+    };
+    query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| {
+            rows.flatten()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn paths_equal(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -194,6 +218,15 @@ pub async fn run_import_user(app: Arc<App>, operation_id: String, from: PathBuf)
             return;
         }
     };
+
+    // Since 0.3.9 the source user's downloads live in their shared models folder, not
+    // `<from>\models`: read where its own registry says they are (read only).
+    let mut entries = entries;
+    for path in registered_model_paths(&from) {
+        if !entries.iter().any(|known| paths_equal(known, &path)) {
+            entries.push(path);
+        }
+    }
 
     let mut imported = Vec::new();
     let mut skipped = Vec::new();

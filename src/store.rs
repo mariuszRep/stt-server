@@ -158,9 +158,118 @@ pub fn models_dir(app: &App) -> ApiResult<Option<PathBuf>> {
     if let Some(dir) = app.models_dir.read().map_err(internal)?.clone() {
         return Ok(Some(dir));
     }
-    Ok(user_models_dir_setting(app)?
-        .map(PathBuf::from)
-        .or_else(crate::app::default_user_models_dir))
+    Ok(Some(
+        user_models_dir_setting(app)?
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::app::default_user_models_dir(&app.data_dir)),
+    ))
+}
+
+/// Is `dir` a folder another program manages (Ollama's)? Such a folder is only ever read.
+pub fn managed_by_another_program(dir: &Path) -> bool {
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    crate::ollama::find().is_some_and(|ollama| canonical(&ollama) == canonical(dir))
+        || (dir.join("manifests").is_dir() && dir.join("blobs").is_dir())
+}
+
+/// The shared models folder downloads and imports go into: the models folder in effect, unless
+/// another program manages it (then the default shared folder, so Ollama's is never written).
+/// Created when missing.
+pub fn download_dir(app: &App) -> ApiResult<PathBuf> {
+    let dir = models_dir(app)?
+        .filter(|dir| !managed_by_another_program(dir))
+        .unwrap_or_else(|| crate::app::default_user_models_dir(&app.data_dir));
+    fs::create_dir_all(&dir).map_err(internal)?;
+    Ok(dir)
+}
+
+/// A plain, readable file name for a model file in `dir` that never overwrites another file:
+/// the catalog's file name, else `<stem>-<first 8 of sha256>.gguf`, else with `-2`, `-3`...
+pub fn readable_destination(dir: &Path, filename: &str, sha256: &str) -> PathBuf {
+    let base = Path::new(filename)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut base: String = base
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if base.trim_matches(['.', ' ', '_']).is_empty() {
+        base = format!("{sha256}.gguf");
+    }
+    let path = Path::new(&base);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| base.clone());
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "gguf".to_owned());
+    let short: String = sha256
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let candidate = dir.join(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("{stem}-{short}.{extension}")
+        } else {
+            format!("{stem}-{short}-{n}.{extension}")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Moves `from` to `to` (a path that does not exist yet). A rename when both are on one drive;
+/// across drives, a copy to `<to>.part`, a check of its size against the original, a rename into
+/// place and only then removal of the original. The original is never removed unless the copy is
+/// complete. Never replaces an existing file.
+pub fn move_file_safely(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let part = to.with_extension(format!(
+        "{}.part",
+        to.extension().and_then(|e| e.to_str()).unwrap_or("gguf")
+    ));
+    let copied = fs::copy(from, &part)?;
+    let original = fs::metadata(from)?.len();
+    if copied != original || fs::metadata(&part)?.len() != original {
+        let _ = fs::remove_file(&part);
+        return Err(std::io::Error::other("copy is incomplete"));
+    }
+    fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
+    if to.exists() {
+        let _ = fs::remove_file(&part);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    fs::rename(&part, to)?;
+    fs::remove_file(from)
 }
 
 /// What a models-folder choice means: `ollama` is Ollama's own folder, `default` this server's
@@ -440,10 +549,8 @@ pub fn promote_verified_model_with_source(
     bytes: u64,
     source: &str,
 ) -> Result<(), String> {
-    let destination = app
-        .data_dir
-        .join("models")
-        .join(format!("{}.gguf", file.sha256));
+    let folder = download_dir(app).map_err(|error| error.message)?;
+    let destination = readable_destination(&folder, &file.filename, &file.sha256);
     let mut db = app.db.lock().map_err(|error| error.to_string())?;
     let transaction = db.transaction().map_err(|error| error.to_string())?;
     let state: String = transaction
@@ -471,7 +578,8 @@ pub fn promote_verified_model_with_source(
         )
         .map_err(|error| error.to_string())?;
     let mtime = crate::verify::file_mtime_ms(stage).map_err(|error| error.to_string())?;
-    fs::rename(stage, &destination).map_err(|error| error.to_string())?;
+    move_file_safely(stage, &destination).map_err(|error| error.to_string())?;
+    let mtime = crate::verify::file_mtime_ms(&destination).unwrap_or(mtime);
     transaction
         .execute(
             "UPDATE installed SET mtime_ms=?2, needs_verification=0 WHERE id=?1",
@@ -486,7 +594,7 @@ pub fn promote_verified_model_with_source(
         )
         .map_err(|error| error.to_string())?;
     if let Err(error) = transaction.commit() {
-        let _ = fs::rename(&destination, stage);
+        let _ = move_file_safely(&destination, stage);
         return Err(error.to_string());
     }
     Ok(())

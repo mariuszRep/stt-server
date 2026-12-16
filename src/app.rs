@@ -333,20 +333,40 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
-/// Default drop-in `user_models_dir` when the setting has never been written
-/// (user decision 2026-09-25): inside this install's single data folder, at
-/// `<data dir>\models` -- the same folder the managed store uses, so a user
-/// can drop files in next to ones already downloaded/imported. Per-user this
-/// is `%LOCALAPPDATA%\OpenVibeAI\STT Server\models`; machine-wide this is
-/// `%ProgramData%\OpenVibeAI\STT Server\models`, shared by every user of the
-/// machine rather than tied to whichever user happened to install the
-/// service. `STT_SERVER_USER_MODELS_DIR_DEFAULT` overrides this for tests,
-/// mirroring `STT_SERVER_DATA_DIR`'s role for the data directory.
-pub fn default_user_models_dir() -> Option<PathBuf> {
+/// The shared models folder when `user_models_dir` has never been written (owner decision
+/// 2026-12-14, vision "Models belong to the computer, not to one app"): `%USERPROFILE%\models`,
+/// a folder of its own apart from any app, for the standard per-user install. Any other data
+/// folder (a machine-wide install, a custom `--data-dir` such as a test's) keeps
+/// `<data dir>\models`, so a test or a service never writes into a person's profile.
+/// `STT_SERVER_USER_MODELS_DIR_DEFAULT` overrides this for tests.
+pub fn default_user_models_dir(data_dir: &Path) -> PathBuf {
     if let Some(over) = std::env::var_os("STT_SERVER_USER_MODELS_DIR_DEFAULT") {
-        return Some(PathBuf::from(over));
+        return PathBuf::from(over);
     }
-    Some(data_dir().join("models"))
+    default_models_dir_for(
+        data_dir,
+        per_user_data_dir_opt().as_deref(),
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .as_deref(),
+    )
+}
+
+/// Pure core of [`default_user_models_dir`].
+fn default_models_dir_for(
+    data_dir: &Path,
+    per_user_data_dir: Option<&Path>,
+    profile: Option<&Path>,
+) -> PathBuf {
+    let same = |a: &Path, b: &Path| {
+        let a = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+        let b = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+        a == b
+    };
+    match (per_user_data_dir, profile) {
+        (Some(per_user), Some(profile)) if same(data_dir, per_user) => profile.join("models"),
+        _ => data_dir.join("models"),
+    }
 }
 
 /// Restrict `auth.token` to the current user account, whatever the data
@@ -475,11 +495,7 @@ fn reconcile_user_folder_row(
     Ok(())
 }
 
-fn reconcile_installed(
-    db: &Connection,
-    catalog: &[CatalogModel],
-    data_dir: &Path,
-) -> Result<(), Box<dyn Error>> {
+fn reconcile_installed(db: &Connection, catalog: &[CatalogModel]) -> Result<(), Box<dyn Error>> {
     let mut query =
         db.prepare("SELECT id,path,sha256,quant,source,size_bytes,mtime_ms FROM installed")?;
     let installed = query
@@ -496,7 +512,6 @@ fn reconcile_installed(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(query);
-    let model_dir = fs::canonicalize(data_dir.join("models"))?;
     for (id, path, recorded_hash, recorded_quant, source, recorded_size, recorded_mtime) in
         installed
     {
@@ -529,7 +544,6 @@ fn reconcile_installed(
         let unchanged = expected.is_some_and(|file| {
             file.sha256.eq_ignore_ascii_case(&recorded_hash)
                 && recorded_size == Some(file.size_bytes as i64)
-                && fs::canonicalize(&artifact).is_ok_and(|p| p.starts_with(&model_dir))
                 && fs::metadata(&artifact).is_ok_and(|m| m.len() == file.size_bytes)
                 && crate::verify::file_mtime_ms(&artifact)
                     .ok()
@@ -706,10 +720,24 @@ pub fn open_app_at_full(
     db.execute("UPDATE operations SET state='failed', error='Interrupted by service restart', updated_at=?1, finished_at=?1 WHERE state IN ('queued','running')", params![now])?;
     // A validation start must not move import staging files: database changes
     // can roll back, filesystem reconciliation cannot.
+    // A folder that is gone (Ollama was uninstalled) must not keep dictation from starting.
+    let models_dir = bind_overrides.models_dir.as_deref().and_then(|choice| {
+        match crate::store::resolve_models_dir(choice) {
+            Ok(dir) => Some(dir.unwrap_or_else(|| default_user_models_dir(&data_dir))),
+            Err(reason) => {
+                eprintln!("warning: --models-dir {choice} is ignored: {reason}");
+                None
+            }
+        }
+    });
     if !crate::update_transaction::maintenance(&data_dir) {
         reconcile_interrupted_imports(&db, &data_dir)?;
+        let target = crate::shared_models::target_folder(&db, &data_dir, models_dir.as_deref());
+        if let Err(error) = crate::shared_models::move_legacy_downloads(&db, &data_dir, &target) {
+            eprintln!("warning: models were not moved to the shared folder: {error}");
+        }
     }
-    reconcile_installed(&db, &catalog.models, &data_dir)?;
+    reconcile_installed(&db, &catalog.models)?;
     if !crate::update_transaction::maintenance(&data_dir) {
         prune_staging(&db, &catalog.models, &data_dir, STAGING_MAX_AGE);
     }
@@ -788,16 +816,6 @@ pub fn open_app_at_full(
         .clone()
         .or(crate::store::read_cors_origins_setting(&db)?)
         .unwrap_or_default();
-    // A folder that is gone (Ollama was uninstalled) must not keep dictation from starting.
-    let models_dir = bind_overrides.models_dir.as_deref().and_then(|choice| {
-        match crate::store::resolve_models_dir(choice) {
-            Ok(dir) => dir.or_else(default_user_models_dir),
-            Err(reason) => {
-                eprintln!("warning: --models-dir {choice} is ignored: {reason}");
-                None
-            }
-        }
-    });
     let network_state = if network_custom {
         crate::network::NetworkReport::custom(&bind_host)
     } else {
@@ -948,20 +966,23 @@ mod install_scope_tests {
         assert_eq!(machine_wide, machine_wide_data_dir());
     }
 
-    /// Not run through `data_dir()`/env overrides directly (both are process-
-    /// global and this suite runs tests in parallel); instead pins the
-    /// invariant `default_user_models_dir` relies on: the drop-in default is
-    /// always `<this install's data folder>/models`, for either scope.
     #[test]
-    fn default_user_models_dir_nests_under_each_scopes_data_dir() {
-        assert!(machine_wide_data_dir()
-            .join("models")
-            .starts_with(machine_wide_data_dir()));
-        // No per-user folder exists when LOCALAPPDATA is unset (service-like
-        // environments); the machine-wide check above still applies.
-        if let Some(per_user) = per_user_data_dir_opt() {
-            assert!(per_user.join("models").starts_with(&per_user));
-        }
+    fn default_models_dir_is_the_profile_folder_only_for_the_per_user_install() {
+        let per_user = Path::new("C:\\nowhere\\Local\\OpenVibeAI\\STT Server");
+        let profile = Path::new("C:\\nowhere\\me");
+        assert_eq!(
+            default_models_dir_for(per_user, Some(per_user), Some(profile)),
+            profile.join("models")
+        );
+        let custom = Path::new("C:\\nowhere\\test-data");
+        assert_eq!(
+            default_models_dir_for(custom, Some(per_user), Some(profile)),
+            custom.join("models")
+        );
+        assert_eq!(
+            default_models_dir_for(per_user, Some(per_user), None),
+            per_user.join("models")
+        );
     }
 
     #[test]
@@ -1288,7 +1309,7 @@ mod recovery_tests {
         let db = app.db.lock().unwrap();
         db.execute("INSERT INTO installed(id,path,sha256,quant,size_bytes,source,mtime_ms) VALUES(?1,?2,?3,?4,4,'import',?5)",
             params![model.slug, artifact.to_string_lossy(), file.sha256, file.quant, mtime]).unwrap();
-        reconcile_installed(&db, &[model.clone()], &dir).unwrap();
+        reconcile_installed(&db, &[model.clone()]).unwrap();
         let needs = || {
             db.query_row("SELECT needs_verification FROM installed", [], |r| {
                 r.get::<_, i64>(0)
@@ -1298,7 +1319,7 @@ mod recovery_tests {
         assert_eq!(needs(), 0);
         db.execute("UPDATE installed SET mtime_ms=NULL", [])
             .unwrap();
-        reconcile_installed(&db, &[model.clone()], &dir).unwrap();
+        reconcile_installed(&db, &[model.clone()]).unwrap();
         assert_eq!(needs(), 1);
         assert!(artifact.exists());
         db.execute(
@@ -1307,7 +1328,7 @@ mod recovery_tests {
         )
         .unwrap();
         fs::write(&artifact, b"changed size").unwrap();
-        reconcile_installed(&db, &[model], &dir).unwrap();
+        reconcile_installed(&db, &[model]).unwrap();
         assert_eq!(needs(), 1);
         assert!(artifact.exists());
         drop(db);
