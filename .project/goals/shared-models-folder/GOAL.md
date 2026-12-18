@@ -24,7 +24,7 @@ description: Models live in one shared folder apart from any app, downloaded wit
 - Two files with the same readable name (different quantisations or hashes) never overwrite each other.
 - `docs/client-contract.md` describes the folder setting; server tests pass.
 
-**Stanzo (whisper-vibes).** No code change needed: it calls the server's API and never reads model paths. Its settings screen shows `user_models_dir`; if the setting's meaning or name changes, the Stanzo label follows in a later Stanzo change.
+**Stanzo.** No code change needed: it calls the server's API and never reads model paths. Its settings screen shows `user_models_dir`; if the setting's meaning or name changes, the Stanzo label follows in a later Stanzo change.
 
 **Not in this goal:** sharing one folder between a per-user and a machine-wide install, removing files from the shared folder that the server did not download, and Ollama's own blob format.
 

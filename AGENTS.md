@@ -118,7 +118,7 @@ scripts\build-local.ps1 -Offline   # prints binary size and SHA-256
 ## Build, test, release
 
 Nothing builds or ships on its own: every workflow is `workflow_dispatch`-only. The stages run
-from `whisper-vibes/` (vt lives there and finds this repo beside it), never from this folder:
+from `stanzo/` (vt lives there and finds this repo beside it), never from this folder:
 
 ```text
 npm run vt -- server dev                 local gate (scripts/dev-gate.ps1): fmt, clippy, tests

@@ -85,7 +85,7 @@ Things to know when building or shipping it:
   copies in the same folder).
 - The DLLs are built in `lcs\<hash>\bin` under the directory the patch picked and copied beside the binary
   (patch 2). A program that ships the exe ships them with it, plus the three runtime DLLs (`scripts/build-local.ps1`
-  copies those from `System32`; `whisper-vibes/scripts/stage-stt-runtime.mjs` stages all ten beside the sidecar).
+  copies those from `System32`; `stanzo/scripts/stage-stt-runtime.mjs` stages all ten beside the sidecar).
 - The wrapper is compiled with the program's static runtime (`/MT`) while the DLLs use `/MD`; only plain C types,
   `char*` strings freed by the wrapper's own `free` function, and no C++ exception cross that boundary.
 - Never call a `ggml_*` function from Rust (`src/llama_engine.rs` explains why).

@@ -29,7 +29,7 @@ goal. A live dictation turn always goes first on the graphics chip; generation w
 
 From this goal `stt-server.exe` loads llama.cpp and cannot start without the llama.cpp DLLs and the
 Visual C++ runtime beside it. `scripts/build-local.ps1` copies them into `s\release`, and Stanzo's
-local staging (`whisper-vibes/scripts/stage-stt-runtime.mjs`) copies them with the exe. No public
+local staging (`stanzo/scripts/stage-stt-runtime.mjs`) copies them with the exe. No public
 release is published until the shipping-as-a-folder goal, because release and self-update still
 carry only the exe.
 

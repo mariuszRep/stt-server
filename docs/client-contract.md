@@ -1520,7 +1520,7 @@ Notes:
 
 ## 9. Old call -> new call mapping
 
-From `whisper-vibes/apps/web/src/lib/stt-server-client.ts` and
+From `stanzo/apps/web/src/lib/stt-server-client.ts` and
 `stt-sdk/src/providers/local-runtime.ts`:
 
 | Old call | New call |
