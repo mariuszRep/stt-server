@@ -3,7 +3,8 @@
 This repository owns `stt-server`: a single Windows executable that manages local GGUF models
 of every type (speech-to-text, language, vision, combined, read-aloud, embeddings) and serves
 them through an OpenAI-compatible API. It is the local provider of the Local model platform
-workspace (`../local-model-platform`), beside stt-sdk. Direction: `.project/visions/stt-server/`.
+workspace, which lives in this repository at `.project/workspace/`, beside stt-sdk (`../stt-sdk`).
+Start from `vision:local-model-platform`. Direction: `.project/visions/stt-server/`.
 
 ## Read Order
 
