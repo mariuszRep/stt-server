@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "stt-server"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
