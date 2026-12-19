@@ -3,15 +3,15 @@
 This repository owns `stt-server`: a single Windows executable that manages local GGUF models
 of every type (speech-to-text, language, vision, combined, read-aloud, embeddings) and serves
 them through an OpenAI-compatible API. It is the local provider of the Local model platform
-workspace, which lives in this repository at `.project/workspace/`, beside stt-sdk (`../stt-sdk`).
-Start from `vision:local-model-platform`. Direction: `.project/visions/stt-server/`.
+workspace, which lives in this repository at `.projectflows/workspace/`, beside stt-sdk (`../stt-sdk`).
+Start from `vision:local-model-platform`. Direction: `.projectflows/visions/stt-server/`.
 
 ## Read Order
 
-1. The vision in `.project/visions/` (read it with the projectflows MCP `graph_read context`); it is the product intent
+1. The vision in `.projectflows/visions/` (read it with the projectflows MCP `graph_read context`); it is the product intent
 2. The working rules at the end of this file
 3. This file
-4. The relevant goal: `.project/goals/<slug>/GOAL.md` in this repository (read it with `graph_read context`; older goals live under `.projectflows/goals/`). The
+4. The relevant goal: `.projectflows/goals/<slug>/GOAL.md` in this repository (read it with `graph_read context`; older goals are in Git history, removed in `5d4a308`). The
    old cross-repo workspace goals (`build-stt-server-next`, `migrate-voice-typer-to-stt-server-next`,
    `promote-stt-server-next-to-stt-server`: historical slugs, all completed) were folded into the
    visions; the files remain in the `mariuszRep/voice-typer` git history (removed in `d669d09`)
