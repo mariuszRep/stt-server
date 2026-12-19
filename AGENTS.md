@@ -8,7 +8,7 @@ Start from `vision:local-model-platform`. Direction: `.project/visions/stt-serve
 
 ## Read Order
 
-1. The vision in `.project/visions/` (read it with the workspace-graph MCP `graph_read context`); it is the product intent
+1. The vision in `.project/visions/` (read it with the projectflows MCP `graph_read context`); it is the product intent
 2. The working rules at the end of this file
 3. This file
 4. The relevant goal: `.project/goals/<slug>/GOAL.md` in this repository (read it with `graph_read context`; older goals live under `.projectflows/goals/`). The
