@@ -1,8 +1,10 @@
 {
   "mcpServers": {
-    "workspace-graph": {
-      "command": "${LOCALAPPDATA}/WorkspaceGraph/bin/workspace-graph.exe",
-      "args": ["connect"]
+    "projectflows": {
+      "args": [
+        "connect"
+      ],
+      "command": "${LOCALAPPDATA}/Projectflows/bin/projectflows.exe"
     }
   }
 }
