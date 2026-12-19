@@ -13,6 +13,7 @@
 use std::ffi::{c_char, CStr, CString};
 use std::num::NonZeroU16;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::token::LlamaToken;
@@ -25,8 +26,24 @@ use crate::llama_engine::LoadedLlama;
 /// a model trained for 40960 tokens would otherwise take gigabytes.
 pub const MAX_CONTEXT: u32 = 8192;
 
-/// Tokens given to the model in one decode call while it reads the prompt.
+/// The most tokens given to the model in one decode call while it reads the prompt.
 const PROMPT_BATCH: usize = 512;
+
+/// The fewest, and what the first decode call of a prompt gets: the model's speed is not known yet.
+const PROMPT_PIECE_MIN: usize = 32;
+
+/// How long one decode call should take while the model reads the prompt. A live dictation that
+/// arrives meanwhile waits for the call to end (`ChatHooks::before_decode`).
+const PROMPT_PIECE_TIME: Duration = Duration::from_millis(200);
+
+/// How many tokens of the prompt the next decode call gets, when the last one read `last` tokens in
+/// `took`: what the model reads in `PROMPT_PIECE_TIME`, at most twice as many as before.
+fn next_piece(last: usize, took: Duration) -> usize {
+    let fits = last as f64 * PROMPT_PIECE_TIME.as_secs_f64() / took.as_secs_f64().max(1e-6);
+    (fits as usize)
+        .min(last * 2)
+        .clamp(PROMPT_PIECE_MIN, PROMPT_BATCH)
+}
 
 /// `LLAMA_RS_DECODE_EXCEPTION` of `wrapper_chat.h`; bindgen does not export the macro.
 const DECODE_EXCEPTION: i32 = -1000;
@@ -299,11 +316,17 @@ impl LoadedLlama {
         stops.extend(turn.template_stops());
         hooks.started();
 
-        for chunk in prompt.chunks(PROMPT_BATCH) {
+        let mut read = 0;
+        let mut piece = PROMPT_PIECE_MIN;
+        while read < prompt.len() {
             if hooks.before_decode() == Flow::Stop {
                 return Err(ChatError::Cancelled);
             }
-            context.decode(&mut chunk.to_vec())?;
+            let end = prompt.len().min(read + piece);
+            let started = Instant::now();
+            context.decode(&mut prompt[read..end].to_vec())?;
+            piece = next_piece(end - read, started.elapsed());
+            read = end;
         }
 
         let mut bytes = Vec::new();
@@ -413,6 +436,17 @@ mod tests {
 
     fn stops(list: &[&str]) -> Vec<String> {
         list.iter().map(|stop| (*stop).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_prompt_is_read_in_pieces_of_about_the_same_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_piece(32, ms(10)), 64, "grows no faster than double");
+        assert_eq!(next_piece(128, ms(200)), 128);
+        assert_eq!(next_piece(256, ms(800)), 64, "shrinks at once");
+        assert_eq!(next_piece(32, ms(5_000)), PROMPT_PIECE_MIN);
+        assert_eq!(next_piece(512, ms(1)), PROMPT_BATCH);
+        assert_eq!(next_piece(32, Duration::ZERO), 64);
     }
 
     #[test]
